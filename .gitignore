@@ -8,3 +8,5 @@ data/
 .progress-state.json
 .progress-state.tmp
 .progress-tracker.lock
+
+stms/web.py.bak
