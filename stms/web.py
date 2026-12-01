@@ -1,5 +1,5 @@
 """Server-rendered LAN application. No external services or JavaScript required."""
-
+ 
 import hashlib
 import hmac
 import math
@@ -15,62 +15,62 @@ from html import escape
 from http.cookies import SimpleCookie
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlencode
-
+ 
 from .storage import hash_password, now, validate_password, validate_username, verify_password
-
-
+ 
+ 
 MAX_BODY = 11 * 1024 * 1024
 MAX_FILE = 10 * 1024 * 1024
 ALLOWED_EXTENSIONS = {".pdf", ".docx", ".txt", ".png", ".jpg", ".jpeg"}
 KINDS = ("Assignment", "Quiz", "Project", "Other")
-
-
+ 
+ 
 def like_pattern(q):
     return "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-
-
+ 
+ 
 def greeting():
     hour = datetime.now().hour
     return "Good morning" if hour < 12 else "Good afternoon" if hour < 18 else "Good evening"
-
-
+ 
+ 
 def e(value):
     return escape(str(value if value is not None else ""), quote=True)
-
-
+ 
+ 
 def display_time(value):
     if not value:
         return "—"
     return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone().strftime("%b %d, %Y %I:%M %p %Z")
-
-
+ 
+ 
 def deadline_from_form(value):
     try:
         local = datetime.strptime(value, "%Y-%m-%dT%H:%M")
         return local.astimezone().astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     except (ValueError, OverflowError):
         raise Problem("Enter a valid deadline.")
-
-
+ 
+ 
 def deadline_for_form(value):
     return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%dT%H:%M")
-
-
+ 
+ 
 class Problem(Exception):
     def __init__(self, message, status="400 Bad Request"):
         super().__init__(message)
         self.message = message
         self.status = status
-
-
+ 
+ 
 def redirect(path):
     return ("303 See Other", [("Location", path)], b"")
-
-
+ 
+ 
 def notice(path, message):
     return redirect(path + ("&" if "?" in path else "?") + urlencode({"notice": message}))
-
-
+ 
+ 
 class Request:
     def __init__(self, environ, db):
         self.environ = environ
@@ -89,7 +89,7 @@ class Request:
         self.set_cookie = None
         if self.method == "POST":
             self.read_form()
-
+ 
     def read_form(self):
         try:
             length = int(self.environ.get("CONTENT_LENGTH") or 0)
@@ -129,17 +129,17 @@ class Request:
                 raise Problem("Invalid form.")
         else:
             raise Problem("Unsupported form type.")
-
+ 
     def get(self, name, default=""):
         return self.form.get(name, [default])[0]
-
+ 
     def query_value(self, name, default=""):
         return self.query.get(name, [default])[0]
-
+ 
     def csrf_field(self):
         return f'<input type="hidden" name="csrf" value="{e(self.session["csrf"])}">'
-
-
+ 
+ 
 class Application:
     def __init__(self, storage):
         self.storage = storage
@@ -147,7 +147,7 @@ class Application:
         self.failure_lock = threading.Lock()
         self.dummy_password = hash_password(secrets.token_urlsafe(24))
         self.css = (Path(__file__).parent / "static" / "style.css").read_bytes()
-
+ 
     def __call__(self, environ, start_response):
         try:
             db = self.storage.connect()
@@ -201,7 +201,7 @@ class Application:
         ])
         start_response(status, headers)
         return [body]
-
+ 
     def discard_new_files(self, req):
         if req:
             for name in req.created_files:
@@ -209,7 +209,7 @@ class Application:
                     (self.storage.upload_dir / name).unlink(missing_ok=True)
                 except OSError:
                     pass
-
+ 
     def load_session(self, req):
         cookie = SimpleCookie()
         try:
@@ -227,7 +227,7 @@ class Application:
             req.session = row
             if row["user_id"] is not None:
                 req.user = req.db.execute("SELECT id, username, role FROM users WHERE id = ?", (row["user_id"],)).fetchone()
-
+ 
     def new_session(self, req, user_id):
         if req.session:
             req.db.execute("DELETE FROM sessions WHERE token_hash = ?", (req.session["token_hash"],))
@@ -240,7 +240,7 @@ class Application:
         req.session = req.db.execute("SELECT * FROM sessions WHERE token_hash = ?", (token_hash,)).fetchone()
         req.user = req.db.execute("SELECT id, username, role FROM users WHERE id = ?", (user_id,)).fetchone() if user_id else None
         req.set_cookie = f"stms_session={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800"
-
+ 
     def page(self, req, title, content):
         user = req.user if req else None
         message = req.query_value("notice") if req else ""
@@ -259,27 +259,23 @@ class Application:
         else:
             links += [("/teacher/activities", "My activities"), ("/teacher/create", "Create activity"), ("/teacher/submissions", "Submissions"),
                       ("/teacher/students", "Students"), ("/teacher/feedback", "Feedback"), ("/notifications", "Notifications"), ("/settings", "Settings")]
- frontend-clean
         nav_items = "".join(
             '<a href="{}"{}>{}</a>'.format(h, ' class="active"' if req.path == h else "", t) for h, t in links)
-
-        nav_items = "".join(f'<a href="{h}"{" class=\'active\'" if req.path == h else ""}>{t}</a>' for h, t in links)
- master
         return head + f'''<body><div class="app"><aside class="sidebar">{brand}<nav aria-label="Main navigation">{nav_items}</nav><form class="sidebar-logout" method="post" action="/logout">{req.csrf_field()}<button type="submit">Logout</button></form></aside>
             <div class="main"><header class="topbar"><div class="topbar-inner"><div class="account"><a class="bell" href="/notifications" title="Notifications">🔔</a><span class="avatar">{e(user["username"][:1].upper())}</span>
             <span>{e(user["username"])} <small>{e(user["role"])}</small></span>
             </div></div></header>
             <main class="container">{alert}{content}</main></div></div></body></html>'''
-
+ 
     def html(self, req, title, content):
         return ("200 OK", [("Content-Type", "text/html; charset=utf-8")], self.page(req, title, content).encode("utf-8"))
-
+ 
     def require(self, req, role=None):
         if not req.user:
             raise Problem("Please log in to continue.", "401 Unauthorized")
         if role and req.user["role"] != role:
             raise Problem("You do not have permission to view this page.", "403 Forbidden")
-
+ 
     def dispatch(self, req):
         if req.method not in ("GET", "POST"):
             raise Problem("Method not allowed.", "405 Method Not Allowed")
@@ -367,7 +363,7 @@ class Application:
         if match and req.method == "POST":
             return self.read_notification(req, int(match[1]))
         raise Problem("This page could not be found.", "404 Not Found")
-
+ 
     def login(self, req):
         if req.method == "POST":
             username, password = req.get("username").strip(), req.get("password")
@@ -398,7 +394,7 @@ class Application:
             <button type="submit">Sign in</button></form>
             <p class="muted">New student? <a href="/register">Create an account</a></p></section>'''
         return self.html(req, "Sign in", body)
-
+ 
     def register(self, req):
         if req.method == "POST":
             username, password = req.get("username").strip(), req.get("password")
@@ -424,14 +420,14 @@ class Application:
             <label>Confirm password<input type="password" name="confirm_password" autocomplete="new-password" required minlength="10" maxlength="200"></label>
             <button type="submit">Create account</button></form><p><a href="/login">Already have an account?</a></p></section>'''
         return self.html(req, "Register", body)
-
+ 
     def teacher_class(self, req, class_id):
         self.require(req, "teacher")
         row = req.db.execute("SELECT * FROM classes WHERE id = ? AND teacher_id = ?", (class_id, req.user["id"])).fetchone()
         if not row:
             raise Problem("Class not found.", "404 Not Found")
         return row
-
+ 
     def visible_class(self, req, class_id):
         """Return a class only to its teacher or an approved student."""
         self.require(req)
@@ -448,7 +444,7 @@ class Application:
         if not row:
             raise Problem("Class not found.", "404 Not Found")
         return row
-
+ 
     def activity(self, req, activity_id, include_deleted=False):
         row = req.db.execute(
             """SELECT a.*, c.name AS class_name, c.teacher_id FROM activities a
@@ -467,7 +463,7 @@ class Application:
         if not permitted:
             raise Problem("Activity not found.", "404 Not Found")
         return row
-
+ 
     def tasks(self, req, class_id=None):
         return req.db.execute(
             """SELECT a.*, c.name AS class_name, s.id AS submission_id, s.submitted_at,
@@ -481,13 +477,13 @@ class Application:
                    (SELECT 1 FROM activity_targets t WHERE t.activity_id = a.id AND t.student_id = en.student_id))
                ORDER BY a.deadline, a.id DESC""", (req.user["id"], class_id, class_id)
         ).fetchall()
-
+ 
     @staticmethod
     def task_status(task):
         if task["submission_id"] is None:
             return ("Pending", task["deadline"] < now())
         return ("Returned" if task["returned_at"] else "Submitted", bool(task["is_late"]))
-
+ 
     def task_cards(self, tasks):
         if not tasks:
             return '<div class="empty">Nothing here yet. When tasks are assigned, they will appear here.</div>'
@@ -502,7 +498,7 @@ class Application:
                 <strong>{e(task["title"])}</strong><div class="meta">{e(task["class_name"])} · {e(task["kind"])} · Due {e(display_time(task["deadline"]))}</div></div>
                 <div class="badges">{badge}<span class="arrow" aria-hidden="true">→</span></div></a>''')
         return '<div class="list">' + "".join(cards) + "</div>"
-
+ 
     def filter_tasks(self, req, tasks):
         query = req.query_value("q").strip()[:100]
         status_filter = req.query_value("status", "all")
@@ -521,7 +517,7 @@ class Application:
         form = f'''<form method="get" class="filter-bar"><label>Search<input name="q" value="{e(query)}" placeholder="Search tasks"></label>
             <label>Status<select name="status">{options}</select></label><button>Apply filters</button></form>'''
         return filtered, form
-
+ 
     def eligible_students(self, req, activity):
         return req.db.execute(
             """SELECT u.id, u.username, s.id AS submission_id, s.submitted_at, s.is_late,
@@ -535,7 +531,7 @@ class Application:
                ORDER BY lower(u.username)""",
             (activity["id"], activity["class_id"], activity["target_mode"], activity["id"])
         ).fetchall()
-
+ 
     def dashboard(self, req):
         if req.user["role"] == "student":
             tasks = self.tasks(req)
@@ -592,7 +588,7 @@ class Application:
             <section class="section"><div class="section-heading"><h2>Recent submissions</h2><a href="/teacher/submissions">View all →</a></div>
             {self.submission_table(self.latest_submissions(req, 5))}</section>'''
         return self.html(req, "Dashboard", body)
-
+ 
     def student_classes(self, req):
         self.require(req, "student")
         classes = req.db.execute(
@@ -612,7 +608,7 @@ class Application:
             <h1>My classes</h1><p class="muted">Open an approved class to see its work, members, and updates.</p></div>
             <a class="button secondary" href="/classes/join">Join a class</a></div>
             <div class="class-grid">{"".join(cards) or '<div class="empty">No classes yet. Ask your teacher for a class code.</div>'}</div>''')
-
+ 
     @staticmethod
     def table(heads, rows, empty="Nothing here yet."):
         if not rows:
@@ -620,13 +616,13 @@ class Application:
         head = "".join(f"<th>{h}</th>" for h in heads)
         body = "".join("<tr>" + "".join(f"<td>{c}</td>" for c in row) + "</tr>" for row in rows)
         return f'<div class="table-wrap"><table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>'
-
+ 
     @staticmethod
     def sub_status(row):
         if row["returned_at"]:
             return '<span class="badge info">Returned</span>'
         return '<span class="badge danger-badge">Late</span>' if row["is_late"] else '<span class="badge success">Submitted</span>'
-
+ 
     def latest_submissions(self, req, limit=None, q=""):
         rows = req.db.execute(
             """SELECT s.id, s.submitted_at, s.is_late, u.username, a.title, a.max_score, f.grade, f.returned_at
@@ -636,13 +632,13 @@ class Application:
                AND s.id = (SELECT MAX(id) FROM submissions WHERE activity_id = s.activity_id AND student_id = s.student_id)
                ORDER BY s.id DESC""", (req.user["id"], like_pattern(q))).fetchall()
         return rows[:limit] if limit else rows
-
+ 
     def submission_table(self, rows):
         data = [[e(r["username"]), e(r["title"]), e(display_time(r["submitted_at"])), self.sub_status(r),
                  "—" if r["grade"] is None else f'{r["grade"]:g} / {r["max_score"]:g}',
                  f'<a class="button small-button" href="/submissions/{r["id"]}/review">Review</a>'] for r in rows]
         return self.table(["Student", "Activity", "Submitted", "Status", "Grade", ""], data, "No submissions yet.")
-
+ 
     def teacher_submissions(self, req):
         self.require(req, "teacher")
         q = req.query_value("q").strip()
@@ -654,7 +650,7 @@ class Application:
         return self.html(req, "Submissions", f'''<div class="page-heading"><div><h1>Submissions</h1><p class="muted">Monitor and review student work.</p></div></div>
             <div class="stats">{stats}</div><form class="filter-bar section" method="get"><label>Search student<input name="q" value="{e(q)}" placeholder="Student name"></label>
             <button>Search</button></form><section class="section">{self.submission_table(rows)}</section>''')
-
+ 
     def teacher_activities(self, req):
         self.require(req, "teacher")
         q = req.query_value("q").strip()
@@ -673,7 +669,7 @@ class Application:
             <a class="button" href="/teacher/create">+ Create activity</a></div>
             <form class="filter-bar" method="get"><label>Search activities<input name="q" value="{e(q)}" placeholder="Activity title"></label><button>Search</button></form>
             <section class="section">{self.table(["Title", "Class", "Type", "Deadline", "Submitted", "Status", "Actions"], data, "No activities yet.")}</section>''')
-
+ 
     def teacher_students(self, req):
         self.require(req, "teacher")
         q = req.query_value("q").strip()
@@ -691,7 +687,7 @@ class Application:
         return self.html(req, "Students", f'''<div class="page-heading"><div><h1>Students</h1><p class="muted">Progress of students in your classes.</p></div></div>
             <form class="filter-bar" method="get"><label>Search students<input name="q" value="{e(q)}" placeholder="Student name"></label><button>Search</button></form>
             <section class="section">{self.table(["Student", "Class", "Completed", "Pending", "Progress"], data, "No approved students yet.")}</section>''')
-
+ 
     def grades(self, req):
         self.require(req, "student")
         rows = req.db.execute(
@@ -710,7 +706,7 @@ class Application:
                  "—" if r["grade"] is None else f'{r["grade"]:g}', f'{r["max_score"]:g}', f'<span class="prewrap">{e(r["comments"]) or "—"}</span>'] for r in rows]
         return self.html(req, "Grades & feedback", f'''<div class="page-heading"><div><h1>Grades &amp; feedback</h1><p class="muted">Scores and comments from your teachers.</p></div></div>
             <div class="stats">{stats}</div><section class="section">{self.table(["Activity", "Submitted", "Score", "Maximum", "Feedback"], data, "No graded work yet.")}</section>''')
-
+ 
     def student_feed(self, req, limit=None):
         cutoff = (datetime.now(timezone.utc) + timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
         events = []
@@ -727,11 +723,11 @@ class Application:
         rows = "".join(f'<a class="simple-row" href="{l}"><span>{i} {e(text)}</span><span class="meta">{e(display_time(ts))}</span></a>'
                        for ts, i, text, l in events)
         return f'<div class="list">{rows}</div>' if rows else '<div class="empty">No activity yet.</div>'
-
+ 
     def student_notifications(self, req):
         return self.html(req, "Notifications", f'''<div class="page-heading"><div><h1>Notifications</h1>
             <p class="muted">New activities, deadlines, submissions and feedback.</p></div></div>{self.student_feed(req, 30)}''')
-
+ 
     def submitted_work(self, req):
         self.require(req, "student")
         rows = []
@@ -745,7 +741,7 @@ class Application:
             rows.append([f'<strong>{e(t["title"])}</strong>', e(display_time(t["submitted_at"])), badge, grade, action])
         return self.html(req, "Submitted work", f'''<div class="page-heading"><div><h1>Submitted work</h1>
             <p class="muted">Track everything you have handed in.</p></div></div>{self.table(["Activity", "Submitted", "Status", "Grade", "Action"], rows, "You have not submitted anything yet.")}''')
-
+ 
     def teacher_create(self, req):
         self.require(req, "teacher")
         classes = req.db.execute("SELECT * FROM classes WHERE teacher_id = ? ORDER BY name", (req.user["id"],)).fetchall()
@@ -756,7 +752,7 @@ class Application:
         empty = '<div class="empty">Create a class first, then add activities to it.</div>'
         return self.html(req, "Create activity", f'''<div class="page-heading"><div><h1>Create activity</h1>
             <p class="muted">Choose the class this activity is for.</p></div></div><div class="class-grid">{cards or empty}</div>''')
-
+ 
     def teacher_feedback(self, req):
         self.require(req, "teacher")
         rows = req.db.execute(
@@ -769,7 +765,7 @@ class Application:
                  f'<a href="/submissions/{r["id"]}/review">Edit</a>'] for r in rows]
         return self.html(req, "Feedback", f'''<div class="page-heading"><div><h1>Feedback</h1>
             <p class="muted">Grades and comments you have returned.</p></div></div>{self.table(["Student", "Activity", "Grade", "Feedback", "Returned", ""], data, "No feedback returned yet.")}''')
-
+ 
     def settings(self, req):
         if req.method == "POST":
             current, new, confirm = req.get("current"), req.get("new"), req.get("confirm")
@@ -790,7 +786,7 @@ class Application:
             <label>New password<input type="password" name="new" required minlength="10" maxlength="200" autocomplete="new-password"></label>
             <label>Confirm new password<input type="password" name="confirm" required minlength="10" maxlength="200" autocomplete="new-password"></label>
             <button>Save changes</button></form></div>''')
-
+ 
     def create_class(self, req):
         self.require(req, "teacher")
         if req.method == "POST":
@@ -806,7 +802,7 @@ class Application:
             <form method="post" class="panel form-stack">{req.csrf_field()}
             <label>Class name<input name="name" required maxlength="100" placeholder="e.g. Science 101"></label>
             <button>Create class</button></form></div>''')
-
+ 
     def join_class(self, req):
         self.require(req, "student")
         if req.method == "POST":
@@ -823,14 +819,14 @@ class Application:
             <p class="muted">Enter the code provided by your teacher.</p>
             <form method="post" class="panel form-stack">{req.csrf_field()}<label>Class code<input name="code" required maxlength="20"></label>
             <button>Request to join</button></form></div>''')
-
+ 
     def approve(self, req, class_id, student_id):
         self.teacher_class(req, class_id)
         result = req.db.execute("UPDATE enrollments SET status = 'approved' WHERE class_id = ? AND student_id = ? AND status = 'pending'", (class_id, student_id))
         if not result.rowcount:
             raise Problem("Join request not found.", "404 Not Found")
         return notice(f"/classes/{class_id}", "Student approved.")
-
+ 
     def class_page(self, req, class_id):
         if req.user["role"] == "student":
             return self.student_class_page(req, class_id)
@@ -862,7 +858,7 @@ class Application:
             <aside><section class="panel"><h2>Join requests</h2>{requests or '<p class="muted">No pending requests.</p>'}</section>
             <section class="panel"><h2>Students</h2><p>{members}</p></section></aside></div>'''
         return self.html(req, row["name"], body)
-
+ 
     def student_class_page(self, req, class_id):
         self.require(req, "student")
         classroom = self.visible_class(req, class_id)
@@ -888,7 +884,7 @@ class Application:
             <aside><section class="panel"><h2>Members</h2><p><strong>Teacher:</strong> {e(classroom["teacher_name"])}</p>
             <p class="muted">Approved students</p><ul class="member-list">{member_list or '<li>No students yet.</li>'}</ul></section></aside></div>'''
         return self.html(req, classroom["name"], body)
-
+ 
     def class_content(self, req, class_id, teacher):
         visibility = "" if teacher else " AND deleted_at IS NULL"
         announcements = req.db.execute(
@@ -934,7 +930,7 @@ class Application:
             <div class="list">{"".join(posts) or '<div class="empty">No announcements yet.</div>'}</div></section>
             <section class="section"><div class="section-heading"><h2>Class resources</h2>{add_file}</div>
             <div class="list">{"".join(files) or '<div class="empty">No shared resources yet.</div>'}</div></section>'''
-
+ 
     def owned_class_content(self, req, table, content_id, include_deleted=False):
         self.require(req, "teacher")
         if table not in ("announcements", "class_resources"):
@@ -946,7 +942,7 @@ class Application:
         if not row or (row["deleted_at"] and not include_deleted):
             raise Problem("Content not found.", "404 Not Found")
         return row
-
+ 
     def announcement_form(self, req, class_id, announcement_id):
         self.require(req, "teacher")
         post = self.owned_class_content(req, "announcements", announcement_id) if announcement_id else None
@@ -974,7 +970,7 @@ class Application:
             <label>Title<input name="title" maxlength="150" required value="{e(post["title"] if post else "")}"></label>
             <label>Message<textarea name="body" rows="7" maxlength="20000" required>{e(post["body"] if post else "")}</textarea></label>
             <button>Save announcement</button></form></div>''')
-
+ 
     def resource_form(self, req, class_id):
         classroom = self.teacher_class(req, class_id)
         if req.method == "POST":
@@ -997,7 +993,7 @@ class Application:
             <label>Description <small>Optional</small><textarea name="description" maxlength="2000" rows="4"></textarea></label>
             <label>File<input type="file" name="file" accept=".pdf,.docx,.txt,.png,.jpg,.jpeg" required></label>
             <button>Share resource</button></form></div>''')
-
+ 
     def manage_class_content(self, req, table, content_id, action):
         item = self.owned_class_content(req, table, content_id, include_deleted=True)
         kind = "announcement" if table == "announcements" else "resource"
@@ -1012,14 +1008,14 @@ class Application:
         req.db.execute(f"UPDATE {table} SET deleted_at = ? WHERE id = ?",
                        (None if action == "restore" else now(), content_id))
         return notice(f'/classes/{item["class_id"]}', f'{kind.capitalize()} {"restored" if action == "restore" else "deleted"}.')
-
+ 
     def resource_download(self, req, resource_id):
         item = req.db.execute("SELECT * FROM class_resources WHERE id = ? AND deleted_at IS NULL", (resource_id,)).fetchone()
         if not item:
             raise Problem("Resource not found.", "404 Not Found")
         self.visible_class(req, item["class_id"])
         return self.stored_file(item["file_path"], item["original_filename"])
-
+ 
     def activity_form(self, req, class_id, activity_id):
         self.require(req, "teacher")
         activity = self.activity(req, activity_id) if activity_id else None
@@ -1109,13 +1105,13 @@ class Application:
             <p class="muted">Late submissions are accepted and marked late. Submitted versions are preserved.</p>
             <button>Save activity</button></form></div>'''
         return self.html(req, heading, body)
-
+ 
     def delete_activity(self, req, activity_id, restore):
         self.require(req, "teacher")
         activity = self.activity(req, activity_id, include_deleted=True)
         req.db.execute("UPDATE activities SET deleted_at = ? WHERE id = ?", (None if restore else now(), activity_id))
         return notice(f'/classes/{activity["class_id"]}', "Activity restored." if restore else "Activity deleted. Its records were retained.")
-
+ 
     def student_activities(self, req):
         self.require(req, "student")
         filtered, form = self.filter_tasks(req, self.tasks(req))
@@ -1123,7 +1119,7 @@ class Application:
             <h1>My tasks</h1><p class="muted">Find your next assignment or revisit your work.</p></div></div>
             {form}
             <p class="muted">{len(filtered)} task(s) found</p>{self.task_cards(filtered)}''')
-
+ 
     def activity_page(self, req, activity_id):
         activity = self.activity(req, activity_id)
         info = f'''<div class="eyebrow">{e(activity["class_name"])} · {e(activity["kind"])}</div>
@@ -1186,7 +1182,7 @@ class Application:
         return self.html(req, activity["title"], f'''<a class="back" href="/classes/{activity["class_id"]}">← {e(activity["class_name"])}</a>
             <a class="back back-secondary" href="/activities">My tasks</a>{info}{submission_form}
             <section class="section"><h2>Submission history</h2>{"".join(history) or '<div class="empty">You have not submitted this task yet.</div>'}</section>''')
-
+ 
     def save_form_file(self, req):
         raw_name, content = req.files.get("file", ("", b""))
         filename = raw_name.replace("\\", "/").split("/")[-1].strip()
@@ -1202,7 +1198,7 @@ class Application:
         stored = self.storage.save_upload(content, extension)
         req.created_files.append(stored)
         return filename, stored
-
+ 
     def submit(self, req, activity_id):
         self.require(req, "student")
         # Serialize the eligibility check and insert so simultaneous requests cannot
@@ -1228,7 +1224,7 @@ class Application:
         req.db.execute("INSERT INTO notifications(teacher_id, submission_id, created_at) VALUES (?, ?, ?)",
                        (activity["teacher_id"], cur.fetchone()[0], timestamp))
         return notice(f"/activities/{activity_id}", "Your work was submitted.")
-
+ 
     def submission_for(self, req, submission_id):
         submission = req.db.execute(
             """SELECT s.*, u.username, a.class_id, a.title, a.max_score, a.deleted_at, c.teacher_id
@@ -1247,11 +1243,11 @@ class Application:
         if not permitted:
             raise Problem("Submission not found.", "404 Not Found")
         return submission
-
+ 
     def download(self, req, submission_id):
         submission = self.submission_for(req, submission_id)
         return self.stored_file(submission["file_path"], submission["original_filename"])
-
+ 
     def stored_file(self, name, original):
         if not name or Path(name).name != name:
             raise Problem("File not found.", "404 Not Found")
@@ -1261,7 +1257,7 @@ class Application:
             raise Problem("The stored file is unavailable. Contact the system operator.", "404 Not Found")
         return ("200 OK", [("Content-Type", "application/octet-stream"),
                            ("Content-Disposition", f"attachment; filename=\"submission{Path(name).suffix}\"; filename*=UTF-8''{quote(original, safe='')}")], content)
-
+ 
     def review(self, req, submission_id):
         self.require(req, "teacher")
         submission = self.submission_for(req, submission_id)
@@ -1300,7 +1296,7 @@ class Application:
             <label>Grade (out of {e(submission["max_score"])})<input type="number" name="grade" min="0" max="{e(submission["max_score"])}" step="0.01" value="{e(grade)}"></label>
             <label>Comments<textarea name="comments" rows="6" maxlength="20000">{e(comments)}</textarea></label>
             <p class="muted">Returning makes this grade and feedback visible to the student.</p><button>Return to student</button></form></div>''')
-
+ 
     def notifications(self, req):
         if req.user["role"] == "student":
             return self.student_notifications(req)
@@ -1317,7 +1313,7 @@ class Application:
         return self.html(req, "Notifications", f'''<div class="page-heading"><div><div class="eyebrow">UPDATES</div>
             <h1>Notifications</h1><p class="muted">Submissions from your students, in one place.</p></div></div>
             <div class="list">{rows or '<div class="empty">No notifications yet.</div>'}</div>''')
-
+ 
     def read_notification(self, req, notification_id):
         self.require(req, "teacher")
         row = req.db.execute(
@@ -1331,3 +1327,4 @@ class Application:
         if row["deleted_at"]:
             return notice(f'/classes/{row["class_id"]}', "Restore the activity to review its submission.")
         return redirect(f'/submissions/{row["submission_id"]}/review')
+ 
