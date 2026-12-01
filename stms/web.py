@@ -1,0 +1,882 @@
+"""Server-rendered LAN application. No external services or JavaScript required."""
+
+import hashlib
+import hmac
+import math
+import re
+import secrets
+import sqlite3
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from email.parser import BytesParser
+from email.policy import default as email_policy
+from html import escape
+from http.cookies import SimpleCookie
+from pathlib import Path
+from urllib.parse import parse_qs, quote, urlencode
+
+from .storage import hash_password, now, validate_password, validate_username, verify_password
+
+
+MAX_BODY = 11 * 1024 * 1024
+MAX_FILE = 10 * 1024 * 1024
+ALLOWED_EXTENSIONS = {".pdf", ".docx", ".txt", ".png", ".jpg", ".jpeg"}
+KINDS = ("Assignment", "Quiz", "Project", "Other")
+
+
+def e(value):
+    return escape(str(value if value is not None else ""), quote=True)
+
+
+def display_time(value):
+    if not value:
+        return "—"
+    return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone().strftime("%b %d, %Y %I:%M %p %Z")
+
+
+def deadline_from_form(value):
+    try:
+        local = datetime.strptime(value, "%Y-%m-%dT%H:%M")
+        return local.astimezone().astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (ValueError, OverflowError):
+        raise Problem("Enter a valid deadline.")
+
+
+def deadline_for_form(value):
+    return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%dT%H:%M")
+
+
+class Problem(Exception):
+    def __init__(self, message, status="400 Bad Request"):
+        super().__init__(message)
+        self.message = message
+        self.status = status
+
+
+def redirect(path):
+    return ("303 See Other", [("Location", path)], b"")
+
+
+def notice(path, message):
+    return redirect(path + ("&" if "?" in path else "?") + urlencode({"notice": message}))
+
+
+class Request:
+    def __init__(self, environ, db):
+        self.environ = environ
+        self.db = db
+        self.method = environ.get("REQUEST_METHOD", "GET").upper()
+        self.path = environ.get("PATH_INFO", "/")
+        try:
+            self.query = parse_qs(environ.get("QUERY_STRING", ""), keep_blank_values=True, max_num_fields=100)
+        except ValueError:
+            raise Problem("Too many query parameters.")
+        self.form = {}
+        self.files = {}
+        self.created_files = []
+        self.user = None
+        self.session = None
+        self.set_cookie = None
+        if self.method == "POST":
+            self.read_form()
+
+    def read_form(self):
+        try:
+            length = int(self.environ.get("CONTENT_LENGTH") or 0)
+        except ValueError:
+            raise Problem("Invalid request size.")
+        if length < 0 or length > MAX_BODY:
+            raise Problem("Request is too large. The file limit is 10 MB.", "413 Payload Too Large")
+        body = self.environ["wsgi.input"].read(length)
+        if len(body) != length:
+            raise Problem("Incomplete request.")
+        content_type = self.environ.get("CONTENT_TYPE", "")
+        if "\r" in content_type or "\n" in content_type:
+            raise Problem("Invalid content type.")
+        if content_type.startswith("multipart/form-data;"):
+            message = BytesParser(policy=email_policy).parsebytes(
+                b"Content-Type: " + content_type.encode("ascii", "strict") + b"\r\nMIME-Version: 1.0\r\n\r\n" + body
+            )
+            if not message.is_multipart():
+                raise Problem("Invalid upload.")
+            parts = list(message.iter_parts())
+            if len(parts) > 100:
+                raise Problem("Too many form fields.")
+            for part in parts:
+                name = part.get_param("name", header="content-disposition")
+                if not name:
+                    continue
+                payload = part.get_payload(decode=True) or b""
+                filename = part.get_filename()
+                if filename is not None:
+                    self.files[name] = (filename, payload)
+                else:
+                    self.form.setdefault(name, []).append(payload.decode("utf-8", "replace"))
+        elif content_type.startswith("application/x-www-form-urlencoded"):
+            try:
+                self.form = parse_qs(body.decode("utf-8"), keep_blank_values=True, max_num_fields=1000)
+            except (UnicodeDecodeError, ValueError):
+                raise Problem("Invalid form.")
+        else:
+            raise Problem("Unsupported form type.")
+
+    def get(self, name, default=""):
+        return self.form.get(name, [default])[0]
+
+    def query_value(self, name, default=""):
+        return self.query.get(name, [default])[0]
+
+    def csrf_field(self):
+        return f'<input type="hidden" name="csrf" value="{e(self.session["csrf"])}">'
+
+
+class Application:
+    def __init__(self, storage):
+        self.storage = storage
+        self.failures = {}
+        self.failure_lock = threading.Lock()
+        self.dummy_password = hash_password(secrets.token_urlsafe(24))
+        self.css = (Path(__file__).parent / "static" / "style.css").read_bytes()
+
+    def __call__(self, environ, start_response):
+        db = self.storage.connect()
+        req = None
+        try:
+            req = Request(environ, db)
+            if req.path == "/static/style.css" and req.method == "GET":
+                response = ("200 OK", [("Content-Type", "text/css; charset=utf-8")], self.css)
+            else:
+                self.load_session(req)
+                if req.method == "POST":
+                    csrf = req.get("csrf")
+                    if not csrf.isascii() or not hmac.compare_digest(csrf, req.session["csrf"]):
+                        raise Problem("Your form expired or was invalid. Please try again.", "403 Forbidden")
+                response = self.dispatch(req)
+            db.commit()
+        except Problem as exc:
+            db.rollback()
+            self.discard_new_files(req)
+            body = self.page(req, "Something went wrong", f'<div class="alert error">{e(exc.message)}</div><p><a href="/">Back to dashboard</a></p>') if req and req.session else e(exc.message)
+            response = (exc.status, [("Content-Type", "text/html; charset=utf-8")], body.encode("utf-8"))
+        except (UnicodeError, ValueError):
+            db.rollback()
+            self.discard_new_files(req)
+            response = ("400 Bad Request", [("Content-Type", "text/plain; charset=utf-8")], b"Invalid request.")
+        except Exception:
+            db.rollback()
+            self.discard_new_files(req)
+            # Do not expose database details, files, or credentials to the browser.
+            response = ("500 Internal Server Error", [("Content-Type", "text/plain; charset=utf-8")], b"An unexpected error occurred.")
+        finally:
+            db.close()
+        status, headers, body = response
+        if req and req.set_cookie:
+            headers.append(("Set-Cookie", req.set_cookie))
+        headers.extend([
+            ("Content-Length", str(len(body))),
+            ("X-Content-Type-Options", "nosniff"),
+            ("X-Frame-Options", "DENY"),
+            ("Referrer-Policy", "same-origin"),
+            ("Content-Security-Policy", "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"),
+            ("Cache-Control", "no-store"),
+        ])
+        start_response(status, headers)
+        return [body]
+
+    def discard_new_files(self, req):
+        if req:
+            for name in req.created_files:
+                try:
+                    (self.storage.upload_dir / name).unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def load_session(self, req):
+        cookie = SimpleCookie()
+        try:
+            cookie.load(req.environ.get("HTTP_COOKIE", ""))
+            token = cookie["stms_session"].value if "stms_session" in cookie else ""
+        except Exception:
+            token = ""
+        token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        row = req.db.execute(
+            "SELECT * FROM sessions WHERE token_hash = ? AND expires_at > ?", (token_hash, now())
+        ).fetchone()
+        if row is None:
+            self.new_session(req, None)
+        else:
+            req.session = row
+            if row["user_id"] is not None:
+                req.user = req.db.execute("SELECT id, username, role FROM users WHERE id = ?", (row["user_id"],)).fetchone()
+
+    def new_session(self, req, user_id):
+        if req.session:
+            req.db.execute("DELETE FROM sessions WHERE token_hash = ?", (req.session["token_hash"],))
+        token = secrets.token_urlsafe(32)
+        token_hash = hashlib.sha256(token.encode()).hexdigest()
+        csrf = secrets.token_urlsafe(32)
+        expires = (datetime.now(timezone.utc) + timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        req.db.execute("DELETE FROM sessions WHERE expires_at <= ?", (now(),))
+        req.db.execute("INSERT INTO sessions VALUES (?, ?, ?, ?)", (token_hash, user_id, csrf, expires))
+        req.session = req.db.execute("SELECT * FROM sessions WHERE token_hash = ?", (token_hash,)).fetchone()
+        req.user = req.db.execute("SELECT id, username, role FROM users WHERE id = ?", (user_id,)).fetchone() if user_id else None
+        req.set_cookie = f"stms_session={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800"
+
+    def page(self, req, title, content):
+        user = req.user if req else None
+        navigation = ""
+        if user:
+            nav_items = '<a href="/dashboard">Dashboard</a>'
+            if user["role"] == "student":
+                nav_items += '<a href="/activities">My tasks</a><a href="/classes/join">Join a class</a>'
+            else:
+                nav_items += '<a href="/classes/create">New class</a><a href="/notifications">Notifications</a>'
+            navigation = f'''<nav aria-label="Main navigation">{nav_items}</nav>
+                <div class="account"><span>{e(user["username"])} <small>{e(user["role"])}</small></span>
+                <form method="post" action="/logout">{req.csrf_field()}<button class="link-button" type="submit">Log out</button></form></div>'''
+        else:
+            navigation = '<nav><a href="/login">Log in</a><a href="/register">Student registration</a></nav>'
+        message = req.query_value("notice") if req else ""
+        alert = f'<div class="alert success" role="status">{e(message)}</div>' if message else ""
+        return f'''<!doctype html><html lang="en"><head><meta charset="utf-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1">
+            <title>{e(title)} · Classwork</title><link rel="stylesheet" href="/static/style.css"></head>
+            <body><header class="topbar"><div class="topbar-inner"><a class="brand" href="/"><span class="brand-mark">C</span>Classwork</a>{navigation}</div></header>
+            <main class="container">{alert}{content}</main><footer class="footer">Classwork · Your classroom, organized locally</footer></body></html>'''
+
+    def html(self, req, title, content):
+        return ("200 OK", [("Content-Type", "text/html; charset=utf-8")], self.page(req, title, content).encode("utf-8"))
+
+    def require(self, req, role=None):
+        if not req.user:
+            raise Problem("Please log in to continue.", "401 Unauthorized")
+        if role and req.user["role"] != role:
+            raise Problem("You do not have permission to view this page.", "403 Forbidden")
+
+    def dispatch(self, req):
+        if req.method not in ("GET", "POST"):
+            raise Problem("Method not allowed.", "405 Method Not Allowed")
+        path = req.path
+        if path == "/":
+            return redirect("/dashboard" if req.user else "/login")
+        if path == "/login":
+            return self.login(req)
+        if path == "/register":
+            return self.register(req)
+        if path == "/logout" and req.method == "POST":
+            self.new_session(req, None)
+            return notice("/login", "You have been logged out.")
+        self.require(req)
+        if path == "/dashboard" and req.method == "GET":
+            return self.dashboard(req)
+        if path == "/classes/create":
+            return self.create_class(req)
+        if path == "/classes/join":
+            return self.join_class(req)
+        if path == "/activities" and req.method == "GET":
+            return self.student_activities(req)
+        if path == "/notifications" and req.method == "GET":
+            return self.notifications(req)
+        match = re.fullmatch(r"/classes/(\d+)/approve/(\d+)", path)
+        if match and req.method == "POST":
+            return self.approve(req, *map(int, match.groups()))
+        match = re.fullmatch(r"/classes/(\d+)/activities/new", path)
+        if match:
+            return self.activity_form(req, int(match[1]), None)
+        match = re.fullmatch(r"/classes/(\d+)", path)
+        if match and req.method == "GET":
+            return self.class_page(req, int(match[1]))
+        match = re.fullmatch(r"/activities/(\d+)/(edit|delete|restore|submit)", path)
+        if match:
+            activity_id, action = int(match[1]), match[2]
+            if action == "edit":
+                return self.activity_form(req, None, activity_id)
+            if action == "delete" and req.method == "GET":
+                activity = self.activity(req, activity_id)
+                self.require(req, "teacher")
+                return self.html(req, "Delete activity", f'''<div class="narrow"><a class="back" href="/activities/{activity_id}">← Activity</a>
+                    <h1>Delete activity?</h1><div class="panel"><p><strong>{e(activity["title"])}</strong> will be hidden from students and active lists.
+                    Submissions and feedback are retained, and you can restore it from the class page.</p>
+                    <form method="post">{req.csrf_field()}<button class="danger">Delete activity</button>
+                    <a class="button secondary" href="/activities/{activity_id}">Cancel</a></form></div></div>''')
+            if action in ("delete", "restore") and req.method == "POST":
+                return self.delete_activity(req, activity_id, action == "restore")
+            if action == "submit" and req.method == "POST":
+                return self.submit(req, activity_id)
+        match = re.fullmatch(r"/activities/(\d+)", path)
+        if match and req.method == "GET":
+            return self.activity_page(req, int(match[1]))
+        match = re.fullmatch(r"/submissions/(\d+)/(file|review)", path)
+        if match:
+            if match[2] == "file" and req.method == "GET":
+                return self.download(req, int(match[1]))
+            if match[2] == "review":
+                return self.review(req, int(match[1]))
+        match = re.fullmatch(r"/notifications/(\d+)/read", path)
+        if match and req.method == "POST":
+            return self.read_notification(req, int(match[1]))
+        raise Problem("This page could not be found.", "404 Not Found")
+
+    def login(self, req):
+        if req.method == "POST":
+            username, password = req.get("username").strip(), req.get("password")
+            key = req.environ.get("REMOTE_ADDR", "")
+            current = time.monotonic()
+            with self.failure_lock:
+                self.failures = {ip: [t for t in times if current - t < 600] for ip, times in self.failures.items()
+                                 if any(current - t < 600 for t in times)}
+                failures = [t for t in self.failures.get(key, []) if current - t < 600]
+                self.failures[key] = failures
+            if len(failures) >= 8:
+                raise Problem("Too many attempts. Please wait 10 minutes and try again.", "429 Too Many Requests")
+            user = req.db.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
+            valid = len(password) <= 200 and verify_password(password, user["password_hash"] if user else self.dummy_password)
+            if not user or not valid:
+                with self.failure_lock:
+                    self.failures.setdefault(key, []).append(current)
+                raise Problem("Incorrect username or password.")
+            with self.failure_lock:
+                self.failures.pop(key, None)
+            self.new_session(req, user["id"])
+            return notice("/dashboard", "Welcome back.")
+        body = f'''<section class="auth-card"><div class="eyebrow">WELCOME BACK</div><h1>Sign in to Classwork</h1>
+            <p class="muted">Keep classroom work moving, all in one place.</p>
+            <form method="post" class="form-stack">{req.csrf_field()}
+            <label>Username<input name="username" autocomplete="username" required maxlength="40"></label>
+            <label>Password<input type="password" name="password" autocomplete="current-password" required></label>
+            <button type="submit">Sign in</button></form>
+            <p class="muted">New student? <a href="/register">Create an account</a></p></section>'''
+        return self.html(req, "Sign in", body)
+
+    def register(self, req):
+        if req.method == "POST":
+            username, password = req.get("username").strip(), req.get("password")
+            if not validate_username(username):
+                raise Problem("Username must be 3–40 letters, numbers, dots, hyphens, or underscores.")
+            if not validate_password(password):
+                raise Problem("Password must be 10–200 characters.")
+            if password != req.get("confirm_password"):
+                raise Problem("Passwords do not match.")
+            try:
+                cur = req.db.execute("INSERT INTO users(username, password_hash, role, created_at) VALUES (?, ?, 'student', ?)",
+                                     (username, hash_password(password), now()))
+            except sqlite3.IntegrityError:
+                raise Problem("That username is already taken.")
+            self.new_session(req, cur.lastrowid)
+            return notice("/dashboard", "Account created. Ask your teacher for a class code.")
+        body = f'''<section class="auth-card"><div class="eyebrow">STUDENT ACCOUNT</div><h1>Create your account</h1>
+            <p class="muted">Your teacher will approve your class request.</p>
+            <form method="post" class="form-stack">{req.csrf_field()}
+            <label>Username<input name="username" autocomplete="username" required minlength="3" maxlength="40">
+            <small>Letters, numbers, dots, hyphens, and underscores.</small></label>
+            <label>Password<input type="password" name="password" autocomplete="new-password" required minlength="10" maxlength="200"></label>
+            <label>Confirm password<input type="password" name="confirm_password" autocomplete="new-password" required minlength="10" maxlength="200"></label>
+            <button type="submit">Create account</button></form><p><a href="/login">Already have an account?</a></p></section>'''
+        return self.html(req, "Register", body)
+
+    def teacher_class(self, req, class_id):
+        self.require(req, "teacher")
+        row = req.db.execute("SELECT * FROM classes WHERE id = ? AND teacher_id = ?", (class_id, req.user["id"])).fetchone()
+        if not row:
+            raise Problem("Class not found.", "404 Not Found")
+        return row
+
+    def activity(self, req, activity_id, include_deleted=False):
+        row = req.db.execute(
+            """SELECT a.*, c.name AS class_name, c.teacher_id FROM activities a
+               JOIN classes c ON c.id = a.class_id WHERE a.id = ?""", (activity_id,)
+        ).fetchone()
+        if not row or (row["deleted_at"] and not (include_deleted and req.user["role"] == "teacher")):
+            raise Problem("Activity not found.", "404 Not Found")
+        if req.user["role"] == "teacher":
+            permitted = row["teacher_id"] == req.user["id"]
+        else:
+            permitted = req.db.execute(
+                """SELECT 1 FROM enrollments en WHERE en.class_id = ? AND en.student_id = ? AND en.status = 'approved'
+                   AND (? = 'all' OR EXISTS (SELECT 1 FROM activity_targets t WHERE t.activity_id = ? AND t.student_id = ?))""",
+                (row["class_id"], req.user["id"], row["target_mode"], row["id"], req.user["id"])
+            ).fetchone()
+        if not permitted:
+            raise Problem("Activity not found.", "404 Not Found")
+        return row
+
+    def tasks(self, req):
+        return req.db.execute(
+            """SELECT a.*, c.name AS class_name, s.id AS submission_id, s.submitted_at,
+                      s.is_late, f.returned_at, f.grade
+               FROM activities a JOIN classes c ON c.id = a.class_id
+               JOIN enrollments en ON en.class_id = c.id AND en.student_id = ? AND en.status = 'approved'
+               LEFT JOIN submissions s ON s.id = (SELECT MAX(s2.id) FROM submissions s2
+                   WHERE s2.activity_id = a.id AND s2.student_id = en.student_id)
+               LEFT JOIN feedback f ON f.submission_id = s.id
+               WHERE a.deleted_at IS NULL AND (a.target_mode = 'all' OR EXISTS
+                   (SELECT 1 FROM activity_targets t WHERE t.activity_id = a.id AND t.student_id = en.student_id))
+               ORDER BY a.deadline, a.id DESC""", (req.user["id"],)
+        ).fetchall()
+
+    @staticmethod
+    def task_status(task):
+        if task["submission_id"] is None:
+            return ("Pending", task["deadline"] < now())
+        return ("Returned" if task["returned_at"] else "Submitted", bool(task["is_late"]))
+
+    def task_cards(self, tasks):
+        if not tasks:
+            return '<div class="empty">Nothing here yet. When tasks are assigned, they will appear here.</div>'
+        cards = []
+        for task in tasks:
+            status, late = self.task_status(task)
+            late_label = "Overdue" if not task["submission_id"] else "Late"
+            badge = f'<span class="badge {"warning" if late else "neutral"}">{e(late_label if late else status)}</span>'
+            if late and task["submission_id"]:
+                badge += f'<span class="badge neutral">{e(status)}</span>'
+            cards.append(f'''<a class="task-row" href="/activities/{task["id"]}"><div>
+                <strong>{e(task["title"])}</strong><div class="meta">{e(task["class_name"])} · {e(task["kind"])} · Due {e(display_time(task["deadline"]))}</div></div>
+                <div class="badges">{badge}<span class="arrow" aria-hidden="true">→</span></div></a>''')
+        return '<div class="list">' + "".join(cards) + "</div>"
+
+    def eligible_students(self, req, activity):
+        return req.db.execute(
+            """SELECT u.id, u.username, s.id AS submission_id, s.submitted_at, s.is_late,
+                      f.grade, f.returned_at
+               FROM enrollments en JOIN users u ON u.id = en.student_id
+               LEFT JOIN submissions s ON s.id = (SELECT MAX(s2.id) FROM submissions s2
+                   WHERE s2.activity_id = ? AND s2.student_id = u.id)
+               LEFT JOIN feedback f ON f.submission_id = s.id
+               WHERE en.class_id = ? AND en.status = 'approved'
+                 AND (? = 'all' OR EXISTS (SELECT 1 FROM activity_targets t WHERE t.activity_id = ? AND t.student_id = u.id))
+               ORDER BY u.username COLLATE NOCASE""",
+            (activity["id"], activity["class_id"], activity["target_mode"], activity["id"])
+        ).fetchall()
+
+    def dashboard(self, req):
+        if req.user["role"] == "student":
+            tasks = self.tasks(req)
+            pending = sum(t["submission_id"] is None for t in tasks)
+            submitted = len(tasks) - pending
+            overdue = sum(t["submission_id"] is None and t["deadline"] < now() for t in tasks)
+            cutoff = (datetime.now(timezone.utc) + timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            upcoming = [t for t in tasks if t["submission_id"] is None and t["deadline"] <= cutoff]
+            requests = req.db.execute(
+                """SELECT c.name, en.status FROM enrollments en JOIN classes c ON c.id = en.class_id
+                   WHERE en.student_id = ? ORDER BY c.name""", (req.user["id"],)
+            ).fetchall()
+            classes = "".join(f'<span class="chip">{e(c["name"])} · {e(c["status"])}</span>' for c in requests)
+            body = f'''<div class="page-heading"><div><div class="eyebrow">STUDENT DASHBOARD</div>
+                <h1>Hello, {e(req.user["username"])}.</h1><p class="muted">Everything you need for your next step.</p></div>
+                <a class="button secondary" href="/classes/join">Join a class</a></div>
+                <div class="stats"><div class="stat"><span>Pending tasks</span><strong>{pending}</strong></div>
+                <div class="stat"><span>Completed / submitted</span><strong>{submitted}</strong></div>
+                <div class="stat"><span>Overdue</span><strong>{overdue}</strong></div></div>
+                <section class="section"><div class="section-heading"><div><h2>Coming up</h2>
+                <p class="muted">Overdue and due within the next 7 days</p></div><a href="/activities">View all tasks →</a></div>
+                {self.task_cards(upcoming)}</section><section class="section"><h2>Your classes</h2>
+                <div class="chips">{classes or '<span class="muted">No classes yet. Join with a code from your teacher.</span>'}</div></section>'''
+            return self.html(req, "Dashboard", body)
+        classes = req.db.execute("SELECT * FROM classes WHERE teacher_id = ? ORDER BY name", (req.user["id"],)).fetchall()
+        activities = req.db.execute(
+            """SELECT a.* FROM activities a JOIN classes c ON c.id = a.class_id
+               WHERE c.teacher_id = ? AND a.deleted_at IS NULL""", (req.user["id"],)
+        ).fetchall()
+        submitted = pending = 0
+        for activity in activities:
+            rows = self.eligible_students(req, activity)
+            submitted += sum(row["submission_id"] is not None for row in rows)
+            pending += sum(row["submission_id"] is None for row in rows)
+        unread = req.db.execute("SELECT COUNT(*) FROM notifications WHERE teacher_id = ? AND is_read = 0", (req.user["id"],)).fetchone()[0]
+        cards = "".join(f'''<a class="class-card" href="/classes/{c["id"]}"><span class="class-icon">▦</span>
+            <div><strong>{e(c["name"])}</strong><p class="muted">Class code: {e(c["join_code"])}</p></div><span class="arrow">→</span></a>''' for c in classes)
+        body = f'''<div class="page-heading"><div><div class="eyebrow">TEACHER DASHBOARD</div><h1>Welcome, {e(req.user["username"])}.</h1>
+            <p class="muted">A clear view of your classroom activity.</p></div><a class="button" href="/classes/create">+ New class</a></div>
+            <div class="stats"><div class="stat"><span>Active activities</span><strong>{len(activities)}</strong></div>
+            <div class="stat"><span>Submitted</span><strong>{submitted}</strong></div>
+            <div class="stat"><span>Pending submissions</span><strong>{pending}</strong></div>
+            <div class="stat"><span>Unread notifications</span><strong>{unread}</strong></div></div>
+            <section class="section"><div class="section-heading"><div><h2>Your classes</h2><p class="muted">Manage students and activities.</p></div>
+            <a href="/notifications">View notifications →</a></div><div class="class-grid">{cards or '<div class="empty">Create your first class to get started.</div>'}</div></section>'''
+        return self.html(req, "Dashboard", body)
+
+    def create_class(self, req):
+        self.require(req, "teacher")
+        if req.method == "POST":
+            name = req.get("name").strip()
+            if not 1 <= len(name) <= 100:
+                raise Problem("Class name must be 1–100 characters.")
+            code = secrets.token_hex(4).upper()
+            cur = req.db.execute("INSERT INTO classes(teacher_id, name, join_code, created_at) VALUES (?, ?, ?, ?)",
+                                 (req.user["id"], name, code, now()))
+            return notice(f"/classes/{cur.lastrowid}", "Class created. Share the code with your students.")
+        return self.html(req, "Create class", f'''<div class="narrow"><a class="back" href="/dashboard">← Dashboard</a><h1>Create a class</h1>
+            <p class="muted">A private class code will be generated for your students.</p>
+            <form method="post" class="panel form-stack">{req.csrf_field()}
+            <label>Class name<input name="name" required maxlength="100" placeholder="e.g. Science 101"></label>
+            <button>Create class</button></form></div>''')
+
+    def join_class(self, req):
+        self.require(req, "student")
+        if req.method == "POST":
+            code = req.get("code").strip().upper()
+            row = req.db.execute("SELECT * FROM classes WHERE join_code = ?", (code,)).fetchone()
+            if not row:
+                raise Problem("Class code not found. Check it with your teacher.")
+            existing = req.db.execute("SELECT status FROM enrollments WHERE class_id = ? AND student_id = ?", (row["id"], req.user["id"])).fetchone()
+            if existing:
+                raise Problem("You have already joined or requested this class.")
+            req.db.execute("INSERT INTO enrollments VALUES (?, ?, 'pending', ?)", (row["id"], req.user["id"], now()))
+            return notice("/dashboard", "Join request sent. Your teacher must approve it.")
+        return self.html(req, "Join class", f'''<div class="narrow"><a class="back" href="/dashboard">← Dashboard</a><h1>Join a class</h1>
+            <p class="muted">Enter the code provided by your teacher.</p>
+            <form method="post" class="panel form-stack">{req.csrf_field()}<label>Class code<input name="code" required maxlength="20"></label>
+            <button>Request to join</button></form></div>''')
+
+    def approve(self, req, class_id, student_id):
+        self.teacher_class(req, class_id)
+        result = req.db.execute("UPDATE enrollments SET status = 'approved' WHERE class_id = ? AND student_id = ? AND status = 'pending'", (class_id, student_id))
+        if not result.rowcount:
+            raise Problem("Join request not found.", "404 Not Found")
+        return notice(f"/classes/{class_id}", "Student approved.")
+
+    def class_page(self, req, class_id):
+        row = self.teacher_class(req, class_id)
+        enrollments = req.db.execute(
+            """SELECT en.*, u.username FROM enrollments en JOIN users u ON u.id = en.student_id
+               WHERE en.class_id = ? ORDER BY u.username COLLATE NOCASE""", (class_id,)
+        ).fetchall()
+        requests = "".join(f'''<div class="simple-row"><span>{e(en["username"])}</span><form method="post" action="/classes/{class_id}/approve/{en["student_id"]}">
+            {req.csrf_field()}<button class="small-button">Approve</button></form></div>''' for en in enrollments if en["status"] == "pending")
+        members = ", ".join(e(en["username"]) for en in enrollments if en["status"] == "approved") or '<span class="muted">No approved students yet.</span>'
+        activities = req.db.execute("SELECT * FROM activities WHERE class_id = ? ORDER BY deleted_at IS NOT NULL, deadline", (class_id,)).fetchall()
+        cards = []
+        for activity in activities:
+            if activity["deleted_at"]:
+                cards.append(f'''<div class="simple-row"><span><strong>{e(activity["title"])}</strong> <span class="badge neutral">Deleted</span></span>
+                    <form method="post" action="/activities/{activity["id"]}/restore">{req.csrf_field()}<button class="small-button secondary">Restore</button></form></div>''')
+            else:
+                students = self.eligible_students(req, activity)
+                count = sum(s["submission_id"] is not None for s in students)
+                cards.append(f'''<a class="task-row" href="/activities/{activity["id"]}"><div><strong>{e(activity["title"])}</strong>
+                    <div class="meta">{e(activity["kind"])} · Due {e(display_time(activity["deadline"]))}</div></div>
+                    <div class="badges"><span class="badge neutral">{count}/{len(students)} submitted</span><span class="arrow">→</span></div></a>''')
+        body = f'''<a class="back" href="/dashboard">← Dashboard</a><div class="page-heading"><div><div class="eyebrow">YOUR CLASS</div>
+            <h1>{e(row["name"])}</h1><p class="muted">Class code: <strong>{e(row["join_code"])}</strong> · Share with students</p></div>
+            <a class="button" href="/classes/{class_id}/activities/new">+ New activity</a></div>
+            <div class="two-column"><div><section class="section"><h2>Activities</h2><div class="list">{"".join(cards) or '<div class="empty">No activities yet.</div>'}</div></section></div>
+            <aside><section class="panel"><h2>Join requests</h2>{requests or '<p class="muted">No pending requests.</p>'}</section>
+            <section class="panel"><h2>Students</h2><p>{members}</p></section></aside></div>'''
+        return self.html(req, row["name"], body)
+
+    def activity_form(self, req, class_id, activity_id):
+        self.require(req, "teacher")
+        activity = self.activity(req, activity_id) if activity_id else None
+        if activity:
+            class_id = activity["class_id"]
+        classroom = self.teacher_class(req, class_id)
+        students = req.db.execute(
+            """SELECT u.id, u.username FROM enrollments en JOIN users u ON u.id = en.student_id
+               WHERE en.class_id = ? AND en.status = 'approved' ORDER BY u.username COLLATE NOCASE""", (class_id,)
+        ).fetchall()
+        allowed_ids = {s["id"] for s in students}
+        current_targets = set()
+        if activity:
+            current_targets = {r[0] for r in req.db.execute("SELECT student_id FROM activity_targets WHERE activity_id = ?", (activity_id,))}
+        if req.method == "POST":
+            title = req.get("title").strip()
+            instructions = req.get("instructions").strip()
+            kind = req.get("kind")
+            mode = req.get("target_mode")
+            if not 1 <= len(title) <= 150 or not 1 <= len(instructions) <= 20000:
+                raise Problem("A title (up to 150 characters) and instructions (up to 20,000 characters) are required.")
+            if kind not in KINDS or mode not in ("all", "selected"):
+                raise Problem("Select a valid activity type and audience.")
+            try:
+                max_score = float(req.get("max_score"))
+            except ValueError:
+                raise Problem("Enter a valid maximum score.")
+            if not math.isfinite(max_score) or not 0 < max_score <= 1_000_000:
+                raise Problem("Maximum score must be greater than zero and no more than 1,000,000.")
+            deadline = deadline_from_form(req.get("deadline"))
+            try:
+                targets = {int(v) for v in req.form.get("students", [])}
+            except ValueError:
+                raise Problem("Invalid student selection.")
+            if not targets <= allowed_ids:
+                raise Problem("Students must be approved members of this class.")
+            if mode == "selected" and not targets:
+                raise Problem("Select at least one student, or assign the activity to the whole class.")
+            if activity:
+                highest = req.db.execute(
+                    """SELECT MAX(f.grade) FROM feedback f JOIN submissions s ON s.id = f.submission_id
+                       WHERE s.activity_id = ?""", (activity_id,)
+                ).fetchone()[0]
+                if highest is not None and max_score < highest:
+                    raise Problem("The maximum score cannot be lower than an existing grade.")
+                req.db.execute(
+                    """UPDATE activities SET title=?, kind=?, instructions=?, deadline=?, max_score=?, target_mode=?, allow_resubmit=?
+                       WHERE id=?""",
+                    (title, kind, instructions, deadline, max_score, mode, int(req.get("allow_resubmit") == "yes"), activity_id)
+                )
+                req.db.execute("UPDATE submissions SET is_late = (submitted_at > ?) WHERE activity_id = ?", (deadline, activity_id))
+                req.db.execute("DELETE FROM activity_targets WHERE activity_id = ?", (activity_id,))
+            else:
+                cur = req.db.execute(
+                    """INSERT INTO activities(class_id, title, kind, instructions, deadline, max_score, target_mode, allow_resubmit, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (class_id, title, kind, instructions, deadline, max_score, mode, int(req.get("allow_resubmit") == "yes"), now())
+                )
+                activity_id = cur.lastrowid
+            if mode == "selected":
+                req.db.executemany("INSERT INTO activity_targets(activity_id, student_id) VALUES (?, ?)", [(activity_id, sid) for sid in targets])
+            return notice(f"/activities/{activity_id}", "Activity saved.")
+        title = activity["title"] if activity else ""
+        instructions = activity["instructions"] if activity else ""
+        selected_kind = activity["kind"] if activity else "Assignment"
+        mode = activity["target_mode"] if activity else "all"
+        kind_options = "".join(f'<option value="{e(k)}"{" selected" if k == selected_kind else ""}>{e(k)}</option>' for k in KINDS)
+        student_options = "".join(
+            f'<label class="check"><input type="checkbox" name="students" value="{s["id"]}"{" checked" if s["id"] in current_targets else ""}> {e(s["username"])}</label>'
+            for s in students
+        ) or '<p class="muted">No approved students yet.</p>'
+        checked = " checked" if activity and activity["allow_resubmit"] else ""
+        deadline = deadline_for_form(activity["deadline"]) if activity else ""
+        score = activity["max_score"] if activity else 100
+        heading = "Edit activity" if activity else "Create an activity"
+        body = f'''<div class="narrow"><a class="back" href="/classes/{class_id}">← {e(classroom["name"])}</a><h1>{heading}</h1>
+            <p class="muted">Times use the server computer’s local time zone.</p><form method="post" class="panel form-stack">{req.csrf_field()}
+            <label>Activity title<input name="title" required maxlength="150" value="{e(title)}"></label>
+            <div class="form-grid"><label>Type<select name="kind">{kind_options}</select></label>
+            <label>Deadline<input type="datetime-local" name="deadline" required value="{e(deadline)}"></label></div>
+            <label>Instructions<textarea name="instructions" rows="7" required maxlength="20000">{e(instructions)}</textarea></label>
+            <label>Maximum score<input type="number" name="max_score" min="0.01" max="1000000" step="0.01" required value="{e(score)}"></label>
+            <fieldset><legend>Assign to</legend><label class="check"><input type="radio" name="target_mode" value="all"{" checked" if mode == "all" else ""}> Whole class</label>
+            <label class="check"><input type="radio" name="target_mode" value="selected"{" checked" if mode == "selected" else ""}> Selected students</label>
+            <div class="checkbox-list">{student_options}</div></fieldset>
+            <label class="check"><input type="checkbox" name="allow_resubmit" value="yes"{checked}> Allow resubmissions</label>
+            <p class="muted">Late submissions are accepted and marked late. Submitted versions are preserved.</p>
+            <button>Save activity</button></form></div>'''
+        return self.html(req, heading, body)
+
+    def delete_activity(self, req, activity_id, restore):
+        self.require(req, "teacher")
+        activity = self.activity(req, activity_id, include_deleted=True)
+        req.db.execute("UPDATE activities SET deleted_at = ? WHERE id = ?", (None if restore else now(), activity_id))
+        return notice(f'/classes/{activity["class_id"]}', "Activity restored." if restore else "Activity deleted. Its records were retained.")
+
+    def student_activities(self, req):
+        self.require(req, "student")
+        query = req.query_value("q").strip()[:100]
+        status_filter = req.query_value("status", "all")
+        if status_filter not in ("all", "pending", "submitted", "late", "returned"):
+            status_filter = "all"
+        tasks = self.tasks(req)
+        filtered = []
+        for task in tasks:
+            status, late = self.task_status(task)
+            if query and query.casefold() not in (task["title"] + " " + task["class_name"] + " " + task["instructions"]).casefold():
+                continue
+            if status_filter != "all" and not (status_filter == "late" and late) and status.lower() != status_filter:
+                continue
+            filtered.append(task)
+        options = "".join(f'<option value="{v}"{" selected" if status_filter == v else ""}>{label}</option>'
+                          for v, label in (("all", "All statuses"), ("pending", "Pending"), ("submitted", "Submitted"), ("late", "Late / overdue"), ("returned", "Returned")))
+        return self.html(req, "My tasks", f'''<div class="page-heading"><div><div class="eyebrow">YOUR WORK</div>
+            <h1>My tasks</h1><p class="muted">Find your next assignment or revisit your work.</p></div></div>
+            <form method="get" class="filter-bar"><label>Search<input name="q" value="{e(query)}" placeholder="Search tasks or classes"></label>
+            <label>Status<select name="status">{options}</select></label><button>Apply filters</button></form>
+            <p class="muted">{len(filtered)} task(s) found</p>{self.task_cards(filtered)}''')
+
+    def activity_page(self, req, activity_id):
+        activity = self.activity(req, activity_id)
+        info = f'''<div class="eyebrow">{e(activity["class_name"])} · {e(activity["kind"])}</div>
+            <h1>{e(activity["title"])}</h1><div class="meta">Due {e(display_time(activity["deadline"]))} · {e(activity["max_score"])} points ·
+            Resubmissions {"allowed" if activity["allow_resubmit"] else "not allowed"}</div>
+            <section class="panel section"><h2>Instructions</h2><div class="prewrap">{e(activity["instructions"])}</div></section>'''
+        if req.user["role"] == "teacher":
+            students = self.eligible_students(req, activity)
+            rows = []
+            for student in students:
+                if student["submission_id"]:
+                    status = "Returned" if student["returned_at"] else "Submitted"
+                    if student["is_late"]:
+                        status += " · Late"
+                    action = f'<a href="/submissions/{student["submission_id"]}/review">Review →</a>'
+                else:
+                    status = "Overdue" if activity["deadline"] < now() else "Pending"
+                    action = "—"
+                rows.append(f'<tr><td>{e(student["username"])}</td><td>{e(status)}</td><td>{e(display_time(student["submitted_at"]))}</td><td>{action}</td></tr>')
+            all_submissions = req.db.execute(
+                """SELECT s.id, s.submitted_at, u.username FROM submissions s JOIN users u ON u.id=s.student_id
+                   WHERE s.activity_id=? ORDER BY s.id DESC""", (activity_id,)
+            ).fetchall()
+            history = "".join(f'<li><a href="/submissions/{s["id"]}/review">{e(s["username"])} · {e(display_time(s["submitted_at"]))}</a></li>' for s in all_submissions)
+            content = f'''<a class="back" href="/classes/{activity["class_id"]}">← {e(activity["class_name"])}</a>
+                <div class="page-heading"><div>{info}</div><div class="actions"><a class="button secondary" href="/activities/{activity_id}/edit">Edit</a>
+                <a class="button danger-outline" href="/activities/{activity_id}/delete">Delete</a></div></div>
+                <section class="section"><h2>Submission tracking</h2><div class="table-wrap"><table><thead><tr><th>Student</th><th>Status</th><th>Submitted</th><th></th></tr></thead>
+                <tbody>{"".join(rows) or '<tr><td colspan="4">No assigned students yet.</td></tr>'}</tbody></table></div></section>
+                <section class="section"><h2>All submission versions</h2><ul>{history or '<li class="muted">No submissions yet.</li>'}</ul></section>'''
+            return self.html(req, activity["title"], content)
+        submissions = req.db.execute(
+            """SELECT s.*, f.grade, f.comments, f.returned_at FROM submissions s LEFT JOIN feedback f ON f.submission_id=s.id
+               WHERE s.activity_id=? AND s.student_id=? ORDER BY s.id DESC""", (activity_id, req.user["id"])
+        ).fetchall()
+        history = []
+        for index, s in enumerate(submissions):
+            grade = f'{e(s["grade"])} / {e(activity["max_score"])}' if s["grade"] is not None else "Not graded"
+            comments = f'<div class="prewrap">{e(s["comments"])}</div>' if s["returned_at"] and s["comments"] else ""
+            answer = f'<div class="prewrap answer">{e(s["answer"])}</div>' if s["answer"] else ""
+            file_link = f'<p><a href="/submissions/{s["id"]}/file">Download {e(s["original_filename"])}</a></p>' if s["file_path"] else ""
+            history.append(f'''<article class="panel"><div class="section-heading"><strong>{"Latest submission" if index == 0 else "Previous submission"}</strong>
+                <span class="badge {"warning" if s["is_late"] else "neutral"}">{"Late" if s["is_late"] else "On time"}</span></div>
+                <p class="muted">{e(display_time(s["submitted_at"]))} · {"Returned" if s["returned_at"] else "Awaiting review"}</p>
+                {answer}{file_link}<p><strong>Grade:</strong> {grade}</p>{comments}</article>''')
+        if not submissions or activity["allow_resubmit"]:
+            submission_form = f'''<section class="panel section"><h2>{"Resubmit your work" if submissions else "Submit your work"}</h2>
+                <p class="muted">Enter an answer, attach a file, or both. Accepted: PDF, DOCX, TXT, PNG, JPG; maximum 10 MB.</p>
+                <form method="post" action="/activities/{activity_id}/submit" enctype="multipart/form-data" class="form-stack">{req.csrf_field()}
+                <label>Written answer<textarea name="answer" rows="6" maxlength="50000"></textarea></label>
+                <label>File<input type="file" name="file" accept=".pdf,.docx,.txt,.png,.jpg,.jpeg"></label>
+                <button>{"Resubmit work" if submissions else "Submit work"}</button></form></section>'''
+        else:
+            submission_form = '<div class="alert">The teacher has not enabled resubmission for this activity.</div>'
+        return self.html(req, activity["title"], f'''<a class="back" href="/activities">← My tasks</a>{info}{submission_form}
+            <section class="section"><h2>Submission history</h2>{"".join(history) or '<div class="empty">You have not submitted this task yet.</div>'}</section>''')
+
+    def submit(self, req, activity_id):
+        self.require(req, "student")
+        # Serialize the eligibility check and insert so simultaneous requests cannot
+        # bypass a disabled resubmission setting.
+        if not req.db.in_transaction:
+            req.db.execute("BEGIN IMMEDIATE")
+        activity = self.activity(req, activity_id)
+        previous = req.db.execute("SELECT 1 FROM submissions WHERE activity_id = ? AND student_id = ? LIMIT 1",
+                                  (activity_id, req.user["id"])).fetchone()
+        if previous and not activity["allow_resubmit"]:
+            raise Problem("Your teacher has not allowed resubmission for this activity.", "403 Forbidden")
+        answer = req.get("answer").strip()
+        if len(answer) > 50000:
+            raise Problem("Written answers must be 50,000 characters or fewer.")
+        raw_name, content = req.files.get("file", ("", b""))
+        filename = raw_name.replace("\\", "/").split("/")[-1].strip()
+        if len(filename) > 150 or any(ord(c) < 32 or ord(c) == 127 for c in filename):
+            raise Problem("The file name is invalid or too long.")
+        if not answer and not filename:
+            raise Problem("Enter an answer or choose a file.")
+        stored = None
+        if filename:
+            extension = Path(filename).suffix.lower()
+            if extension not in ALLOWED_EXTENSIONS:
+                raise Problem("Only PDF, DOCX, TXT, PNG, and JPG files are allowed.")
+            if not content or len(content) > MAX_FILE:
+                raise Problem("Files must be nonempty and no larger than 10 MB.")
+            stored = self.storage.save_upload(content, extension)
+            req.created_files.append(stored)
+        timestamp = now()
+        cur = req.db.execute(
+            """INSERT INTO submissions(activity_id, student_id, answer, file_path, original_filename, submitted_at, is_late)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (activity_id, req.user["id"], answer, stored, filename if stored else None, timestamp, int(timestamp > activity["deadline"]))
+        )
+        req.db.execute("INSERT INTO notifications(teacher_id, submission_id, created_at) VALUES (?, ?, ?)",
+                       (activity["teacher_id"], cur.lastrowid, timestamp))
+        return notice(f"/activities/{activity_id}", "Your work was submitted.")
+
+    def submission_for(self, req, submission_id):
+        submission = req.db.execute(
+            """SELECT s.*, u.username, a.class_id, a.title, a.max_score, a.deleted_at, c.teacher_id
+               FROM submissions s JOIN users u ON u.id=s.student_id
+               JOIN activities a ON a.id=s.activity_id JOIN classes c ON c.id=a.class_id WHERE s.id=?""",
+            (submission_id,)
+        ).fetchone()
+        if not submission:
+            raise Problem("Submission not found.", "404 Not Found")
+        if req.user["role"] == "teacher":
+            permitted = submission["teacher_id"] == req.user["id"]
+        else:
+            permitted = submission["student_id"] == req.user["id"] and not submission["deleted_at"]
+            if permitted:
+                self.activity(req, submission["activity_id"])
+        if not permitted:
+            raise Problem("Submission not found.", "404 Not Found")
+        return submission
+
+    def download(self, req, submission_id):
+        submission = self.submission_for(req, submission_id)
+        name = submission["file_path"]
+        if not name or Path(name).name != name:
+            raise Problem("File not found.", "404 Not Found")
+        try:
+            content = (self.storage.upload_dir / name).read_bytes()
+        except OSError:
+            raise Problem("The stored file is unavailable. Contact the system operator.", "404 Not Found")
+        original = submission["original_filename"]
+        return ("200 OK", [("Content-Type", "application/octet-stream"),
+                           ("Content-Disposition", f"attachment; filename=\"submission{Path(name).suffix}\"; filename*=UTF-8''{quote(original, safe='')}")], content)
+
+    def review(self, req, submission_id):
+        self.require(req, "teacher")
+        submission = self.submission_for(req, submission_id)
+        if submission["deleted_at"]:
+            raise Problem("Restore the activity before reviewing its submissions.", "404 Not Found")
+        feedback = req.db.execute("SELECT * FROM feedback WHERE submission_id = ?", (submission_id,)).fetchone()
+        if req.method == "POST":
+            raw_grade, comments = req.get("grade").strip(), req.get("comments").strip()
+            if len(comments) > 20000:
+                raise Problem("Feedback must be 20,000 characters or fewer.")
+            grade = None
+            if raw_grade:
+                try:
+                    grade = float(raw_grade)
+                except ValueError:
+                    raise Problem("Enter a valid grade.")
+                if not math.isfinite(grade) or not 0 <= grade <= submission["max_score"]:
+                    raise Problem("Grade must be between zero and the activity's maximum score.")
+            if grade is None and not comments:
+                raise Problem("Enter a grade or feedback before returning the submission.")
+            req.db.execute(
+                """INSERT INTO feedback(submission_id, grade, comments, returned_at) VALUES (?, ?, ?, ?)
+                   ON CONFLICT(submission_id) DO UPDATE SET grade=excluded.grade, comments=excluded.comments, returned_at=excluded.returned_at""",
+                (submission_id, grade, comments, now())
+            )
+            return notice(f'/activities/{submission["activity_id"]}', "Feedback returned to the student.")
+        grade = feedback["grade"] if feedback and feedback["grade"] is not None else ""
+        comments = feedback["comments"] if feedback else ""
+        answer = f'<div class="prewrap answer">{e(submission["answer"])}</div>' if submission["answer"] else '<p class="muted">No written answer.</p>'
+        file_link = f'<p><a href="/submissions/{submission_id}/file">Download {e(submission["original_filename"])}</a></p>' if submission["file_path"] else ""
+        return self.html(req, "Review submission", f'''<div class="narrow"><a class="back" href="/activities/{submission["activity_id"]}">← Activity</a>
+            <div class="eyebrow">SUBMISSION REVIEW</div><h1>{e(submission["username"])}</h1>
+            <p class="muted">{e(submission["title"])} · {e(display_time(submission["submitted_at"]))} · {"Late" if submission["is_late"] else "On time"}</p>
+            <section class="panel"><h2>Student work</h2>{answer}{file_link}</section>
+            <form method="post" class="panel form-stack"><h2>Grade and feedback</h2>{req.csrf_field()}
+            <label>Grade (out of {e(submission["max_score"])})<input type="number" name="grade" min="0" max="{e(submission["max_score"])}" step="0.01" value="{e(grade)}"></label>
+            <label>Comments<textarea name="comments" rows="6" maxlength="20000">{e(comments)}</textarea></label>
+            <p class="muted">Returning makes this grade and feedback visible to the student.</p><button>Return to student</button></form></div>''')
+
+    def notifications(self, req):
+        self.require(req, "teacher")
+        notifications = req.db.execute(
+            """SELECT n.*, s.activity_id, u.username, a.title, a.deleted_at
+               FROM notifications n JOIN submissions s ON s.id=n.submission_id JOIN users u ON u.id=s.student_id
+               JOIN activities a ON a.id=s.activity_id WHERE n.teacher_id=? ORDER BY n.id DESC""", (req.user["id"],)
+        ).fetchall()
+        rows = "".join(f'''<div class="simple-row notification"><div><strong>{e(n["username"])}</strong> submitted
+            <strong>{e(n["title"])}</strong> {"<span class='badge neutral'>Deleted activity</span>" if n["deleted_at"] else ""}
+            <div class="meta">{e(display_time(n["created_at"]))} · {"Read" if n["is_read"] else "Unread"}</div></div>
+            <form method="post" action="/notifications/{n["id"]}/read">{req.csrf_field()}<button class="small-button secondary">Open</button></form></div>''' for n in notifications)
+        return self.html(req, "Notifications", f'''<div class="page-heading"><div><div class="eyebrow">UPDATES</div>
+            <h1>Notifications</h1><p class="muted">Submissions from your students, in one place.</p></div></div>
+            <div class="list">{rows or '<div class="empty">No notifications yet.</div>'}</div>''')
+
+    def read_notification(self, req, notification_id):
+        self.require(req, "teacher")
+        row = req.db.execute(
+            """SELECT n.submission_id, a.class_id, a.deleted_at FROM notifications n
+               JOIN submissions s ON s.id=n.submission_id JOIN activities a ON a.id=s.activity_id
+               WHERE n.id=? AND n.teacher_id=?""", (notification_id, req.user["id"])
+        ).fetchone()
+        if not row:
+            raise Problem("Notification not found.", "404 Not Found")
+        req.db.execute("UPDATE notifications SET is_read=1 WHERE id=?", (notification_id,))
+        if row["deleted_at"]:
+            return notice(f'/classes/{row["class_id"]}', "Restore the activity to review its submission.")
+        return redirect(f'/submissions/{row["submission_id"]}/review')
