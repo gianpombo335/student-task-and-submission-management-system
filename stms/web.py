@@ -25,6 +25,10 @@ ALLOWED_EXTENSIONS = {".pdf", ".docx", ".txt", ".png", ".jpg", ".jpeg"}
 KINDS = ("Assignment", "Quiz", "Project", "Other")
 
 
+def like_pattern(q):
+    return "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+
 def greeting():
     hour = datetime.now().hour
     return "Good morning" if hour < 12 else "Good afternoon" if hour < 18 else "Good evening"
@@ -255,7 +259,12 @@ class Application:
         else:
             links += [("/teacher/activities", "My activities"), ("/teacher/create", "Create activity"), ("/teacher/submissions", "Submissions"),
                       ("/teacher/students", "Students"), ("/teacher/feedback", "Feedback"), ("/notifications", "Notifications"), ("/settings", "Settings")]
+ frontend-clean
+        nav_items = "".join(
+            '<a href="{}"{}>{}</a>'.format(h, ' class="active"' if req.path == h else "", t) for h, t in links)
+
         nav_items = "".join(f'<a href="{h}"{" class=\'active\'" if req.path == h else ""}>{t}</a>' for h, t in links)
+ master
         return head + f'''<body><div class="app"><aside class="sidebar">{brand}<nav aria-label="Main navigation">{nav_items}</nav><form class="sidebar-logout" method="post" action="/logout">{req.csrf_field()}<button type="submit">Logout</button></form></aside>
             <div class="main"><header class="topbar"><div class="topbar-inner"><div class="account"><a class="bell" href="/notifications" title="Notifications">🔔</a><span class="avatar">{e(user["username"][:1].upper())}</span>
             <span>{e(user["username"])} <small>{e(user["role"])}</small></span>
@@ -623,9 +632,9 @@ class Application:
             """SELECT s.id, s.submitted_at, s.is_late, u.username, a.title, a.max_score, f.grade, f.returned_at
                FROM submissions s JOIN activities a ON a.id = s.activity_id JOIN classes c ON c.id = a.class_id
                JOIN users u ON u.id = s.student_id LEFT JOIN feedback f ON f.submission_id = s.id
-               WHERE c.teacher_id = ? AND a.deleted_at IS NULL AND u.username LIKE ?
+               WHERE c.teacher_id = ? AND a.deleted_at IS NULL AND u.username ILIKE ?
                AND s.id = (SELECT MAX(id) FROM submissions WHERE activity_id = s.activity_id AND student_id = s.student_id)
-               ORDER BY s.id DESC""", (req.user["id"], f"%{q}%")).fetchall()
+               ORDER BY s.id DESC""", (req.user["id"], like_pattern(q))).fetchall()
         return rows[:limit] if limit else rows
 
     def submission_table(self, rows):
@@ -653,8 +662,8 @@ class Application:
             """SELECT a.id, a.title, a.kind, a.deadline, a.created_at, c.name AS cname,
                (SELECT COUNT(DISTINCT student_id) FROM submissions WHERE activity_id = a.id) AS subs
                FROM activities a JOIN classes c ON c.id = a.class_id
-               WHERE c.teacher_id = ? AND a.deleted_at IS NULL AND a.title LIKE ? ORDER BY a.deadline DESC""",
-            (req.user["id"], f"%{q}%")).fetchall()
+               WHERE c.teacher_id = ? AND a.deleted_at IS NULL AND a.title ILIKE ? ORDER BY a.deadline DESC""",
+            (req.user["id"], like_pattern(q))).fetchall()
         data = [[f'<a href="/activities/{r["id"]}"><strong>{e(r["title"])}</strong></a>', e(r["cname"]), e(r["kind"]),
                  e(display_time(r["deadline"])), r["subs"],
                  '<span class="badge danger-badge">Closed</span>' if r["deadline"] < now() else '<span class="badge success">Published</span>',
@@ -675,10 +684,10 @@ class Application:
                (SELECT COUNT(DISTINCT s.activity_id) FROM submissions s JOIN activities a ON a.id = s.activity_id
                   WHERE a.class_id = c.id AND a.deleted_at IS NULL AND s.student_id = u.id) AS done
                FROM enrollments en JOIN classes c ON c.id = en.class_id JOIN users u ON u.id = en.student_id
-               WHERE c.teacher_id = ? AND en.status = 'approved' AND u.username LIKE ? ORDER BY u.username""",
-            (req.user["id"], f"%{q}%")).fetchall()
+               WHERE c.teacher_id = ? AND en.status = 'approved' AND u.username ILIKE ? ORDER BY lower(u.username)""",
+            (req.user["id"], like_pattern(q))).fetchall()
         data = [[f'<strong>{e(r["username"])}</strong>', e(r["cname"]), r["done"], max(r["total"] - r["done"], 0),
-                 f'<div class="bar"><i style="width:{int(100 * r["done"] / r["total"]) if r["total"] else 0}%"></i></div>'] for r in rows]
+                 f'<div class="bar"><i style="width:{min(100, int(100 * r["done"] / r["total"])) if r["total"] else 0}%"></i></div>'] for r in rows]
         return self.html(req, "Students", f'''<div class="page-heading"><div><h1>Students</h1><p class="muted">Progress of students in your classes.</p></div></div>
             <form class="filter-bar" method="get"><label>Search students<input name="q" value="{e(q)}" placeholder="Student name"></label><button>Search</button></form>
             <section class="section">{self.table(["Student", "Class", "Completed", "Pending", "Progress"], data, "No approved students yet.")}</section>''')
