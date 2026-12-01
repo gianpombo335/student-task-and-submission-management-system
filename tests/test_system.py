@@ -1,5 +1,7 @@
 import io
+import os
 import re
+import secrets
 import tempfile
 import threading
 import unittest
@@ -9,6 +11,8 @@ from datetime import datetime, timedelta
 from urllib.parse import urlencode, urlsplit
 from urllib.request import urlopen
 from wsgiref.simple_server import make_server
+
+from psycopg import sql
 
 from app import QuietHandler, ThreadedServer
 from stms.storage import Storage, verify_password
@@ -83,10 +87,19 @@ class Client:
         return response
 
 
+@unittest.skipUnless(os.environ.get("STMS_TEST_DATABASE_URL"), "Set STMS_TEST_DATABASE_URL for PostgreSQL integration tests")
 class SystemTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
-        self.storage = Storage(self.temp.name)
+        self.addCleanup(self.temp.cleanup)
+        self.storage = Storage(
+            self.temp.name,
+            url=os.environ["STMS_TEST_DATABASE_URL"],
+            schema="stms_test_" + secrets.token_hex(8),
+            sslmode=os.environ.get("STMS_TEST_SSLMODE", "require"),
+        )
+        self.addCleanup(self.drop_test_schema)
+        self.storage.initialize()
         self.storage.create_user("teacher", "password123", "teacher")
         self.app = Application(self.storage)
         self.teacher = Client(self.app)
@@ -94,8 +107,13 @@ class SystemTests(unittest.TestCase):
         self.assertEqual(self.teacher.login("teacher")["status"], 303)
         self.assertEqual(self.student.register("student")["status"], 303)
 
-    def tearDown(self):
-        self.temp.cleanup()
+    def drop_test_schema(self):
+        # Only the randomly named schema created by this test is removed.
+        with closing(self.storage.connect()) as db:
+            db.connection.execute(
+                sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sql.Identifier(self.storage.schema))
+            )
+            db.commit()
 
     def row(self, query, params=()):
         with closing(self.storage.connect()) as db:
@@ -131,6 +149,7 @@ class SystemTests(unittest.TestCase):
         self.assertEqual(Client(self.app).get("/dashboard")["status"], 401)
         duplicate = Client(self.app)
         self.assertEqual(duplicate.register("Student")["status"], 400)
+        self.assertEqual(Client(self.app).login("TEACHER")["status"], 303)
         self.assertEqual(Client(self.app).login("teacher", "wrong-password")["status"], 400)
         stolen_cookie = self.student.cookie
         self.assertEqual(self.student.post("/logout")["status"], 303)
@@ -168,6 +187,135 @@ class SystemTests(unittest.TestCase):
         self.assertEqual(self.teacher.post(f'/classes/{classroom["id"]}/approve/{student_id}')["status"], 303)
         self.assertEqual(new_student.get(f'/activities/{activity["id"]}')["status"], 200)
         self.assertIn(b"Lab report", new_student.get("/activities?status=pending")["body"])
+
+    def test_student_class_page_members_and_filtered_activities(self):
+        classroom, student = self.setup_class()
+        self.storage.create_user("classmate", "password123", "student")
+        classmate = Client(self.app)
+        classmate.login("classmate")
+        classmate.post("/classes/join", {"code": classroom["join_code"]})
+        classmate_id = self.row("SELECT id FROM users WHERE username='classmate'")["id"]
+        self.teacher.post(f'/classes/{classroom["id"]}/approve/{classmate_id}')
+        self.storage.create_user("pendinguser", "password123", "student")
+        pending = Client(self.app)
+        pending.login("pendinguser")
+        pending.post("/classes/join", {"code": classroom["join_code"]})
+        self.assertEqual(pending.get(f'/classes/{classroom["id"]}')["status"], 404)
+        self.assertIn(b"Pending approval", pending.get("/classes")["body"])
+        self.assertNotIn(f'href="/classes/{classroom["id"]}"'.encode(), pending.get("/classes")["body"])
+        self.create_activity(classroom, title="Shared work")
+        self.create_activity(classroom, student, title="Only my work")
+        self.create_activity(classroom, self.row("SELECT * FROM users WHERE id=?", (classmate_id,)), title="Private to classmate")
+        page = self.student.get(f'/classes/{classroom["id"]}')
+        self.assertEqual(page["status"], 200)
+        self.assertIn(b"teacher", page["body"])
+        self.assertIn(b"classmate", page["body"])
+        self.assertNotIn(b"pendinguser", page["body"])
+        self.assertNotIn(classroom["join_code"].encode(), page["body"])
+        self.assertIn(b"Shared work", page["body"])
+        self.assertIn(b"Only my work", page["body"])
+        self.assertNotIn(b"Private to classmate", page["body"])
+        filtered = self.student.get(f'/classes/{classroom["id"]}?q=shared&status=pending')["body"]
+        self.assertIn(b"Shared work", filtered)
+        self.assertNotIn(b"Only my work", filtered)
+        self.assertIn(f'href="/classes/{classroom["id"]}"'.encode(), self.student.get("/dashboard")["body"])
+        self.assertIn(f'href="/classes/{classroom["id"]}"'.encode(), self.student.get("/classes")["body"])
+        self.assertEqual(Client(self.app).get(f'/classes/{classroom["id"]}')["status"], 401)
+
+    def test_class_announcements_and_permissions(self):
+        classroom, _ = self.setup_class()
+        url = f'/classes/{classroom["id"]}/announcements/new'
+        self.assertEqual(self.student.post(url, {"title": "Student post", "body": "no"})["status"], 403)
+        self.assertEqual(self.teacher.post(url, {"title": "Reminder", "body": "Read <script>notes</script>"}, use_csrf=False)["status"], 403)
+        self.assertEqual(self.teacher.post(url, {"title": "Reminder", "body": "Read <script>notes</script>"})["status"], 303)
+        announcement = self.row("SELECT * FROM announcements")
+        page = self.student.get(f'/classes/{classroom["id"]}')["body"]
+        self.assertIn(b"Reminder", page)
+        self.assertIn(b"&lt;script&gt;", page)
+        self.assertNotIn(b"<script>notes", page)
+        self.assertEqual(self.teacher.post(f'/announcements/{announcement["id"]}/edit', {"title": "Updated", "body": "New details"})["status"], 303)
+        self.assertIn(b"New details", self.student.get(f'/classes/{classroom["id"]}')["body"])
+        self.storage.create_user("otherteacher", "password123", "teacher")
+        outsider = Client(self.app)
+        outsider.login("otherteacher")
+        self.assertEqual(outsider.post(f'/announcements/{announcement["id"]}/delete')["status"], 404)
+        self.assertEqual(self.teacher.get(f'/announcements/{announcement["id"]}/delete')["status"], 200)
+        self.assertEqual(self.teacher.post(f'/announcements/{announcement["id"]}/delete')["status"], 303)
+        self.assertNotIn(b"New details", self.student.get(f'/classes/{classroom["id"]}')["body"])
+        self.assertEqual(self.row("SELECT COUNT(*) FROM announcements")[0], 1)
+        self.assertEqual(self.teacher.post(f'/announcements/{announcement["id"]}/restore')["status"], 303)
+        self.assertIn(b"New details", self.student.get(f'/classes/{classroom["id"]}')["body"])
+
+    def test_shared_resources_visibility_and_restore(self):
+        classroom, _ = self.setup_class()
+        url = f'/classes/{classroom["id"]}/resources/new'
+        self.assertEqual(self.student.post(url, {"title": "No"}, ("bad.txt", b"x"))["status"], 403)
+        self.assertEqual(self.teacher.post(url, {"title": "Bad"}, ("bad.exe", b"x"))["status"], 400)
+        self.assertEqual(self.teacher.post(url, {"title": "Large"}, ("big.txt", b"x" * (10 * 1024 * 1024 + 1)))["status"], 400)
+        self.assertEqual(self.teacher.post(url, {"title": "Lesson notes", "description": "Read these"}, ("lesson.txt", b"private class resource"))["status"], 303)
+        resource = self.row("SELECT * FROM class_resources")
+        download_url = f'/resources/{resource["id"]}/download'
+        self.assertEqual(self.student.get(download_url)["body"], b"private class resource")
+        self.assertEqual(self.teacher.get(download_url)["body"], b"private class resource")
+        self.assertIn(b"Lesson notes", self.student.get(f'/classes/{classroom["id"]}')["body"])
+        self.storage.create_user("outsider", "password123", "student")
+        outsider = Client(self.app)
+        outsider.login("outsider")
+        self.assertEqual(outsider.get(download_url)["status"], 404)
+        outsider.post("/classes/join", {"code": classroom["join_code"]})
+        self.assertEqual(outsider.get(download_url)["status"], 404)
+        self.storage.create_user("otherteacher", "password123", "teacher")
+        other_teacher = Client(self.app)
+        other_teacher.login("otherteacher")
+        self.assertEqual(other_teacher.get(download_url)["status"], 404)
+        self.assertEqual(other_teacher.post(f'/resources/{resource["id"]}/delete')["status"], 404)
+        self.assertEqual(self.student.post(f'/resources/{resource["id"]}/delete')["status"], 403)
+        self.assertEqual(self.teacher.post(f'/resources/{resource["id"]}/delete', use_csrf=False)["status"], 403)
+        self.assertEqual(self.teacher.post(f'/resources/{resource["id"]}/delete')["status"], 303)
+        self.assertEqual(self.student.get(download_url)["status"], 404)
+        self.assertNotIn(b"Lesson notes", self.student.get(f'/classes/{classroom["id"]}')["body"])
+        self.assertTrue((self.storage.upload_dir / resource["file_path"]).exists())
+        self.assertEqual(self.teacher.post(f'/resources/{resource["id"]}/restore')["status"], 303)
+        self.assertEqual(self.student.get(download_url)["body"], b"private class resource")
+
+    def test_database_initialization_is_idempotent(self):
+        self.storage.initialize()
+        self.storage.initialize()
+        self.assertEqual(self.row("SELECT username FROM users WHERE username = ?", ("teacher",))[0], "teacher")
+        self.assertEqual(self.row("SELECT COUNT(*) FROM announcements")[0], 0)
+        self.assertEqual(self.row("SELECT COUNT(*) FROM class_resources")[0], 0)
+        self.assertFalse(self.row(
+            """SELECT EXISTS (SELECT 1 FROM pg_namespace n CROSS JOIN LATERAL aclexplode(n.nspacl) a
+                              WHERE n.nspname = ? AND a.grantee = 0 AND a.privilege_type = 'USAGE')""",
+            (self.storage.schema,),
+        )[0])
+
+    def test_connection_uses_tls_when_required(self):
+        if self.storage.sslmode == "disable":
+            self.skipTest("TLS is disabled for this local test server")
+        with closing(self.storage.connect()) as db:
+            self.assertTrue(db.connection.pgconn.ssl_in_use)
+
+    def test_initialization_revokes_browser_role_access(self):
+        with closing(self.storage.connect()) as db:
+            roles = db.execute(
+                "SELECT rolname FROM pg_catalog.pg_roles WHERE rolname IN ('anon', 'authenticated')"
+            ).fetchall()
+            if not roles:
+                self.skipTest("Supabase browser roles are not present in this test database")
+            for role in roles:
+                db.connection.execute(
+                    sql.SQL("GRANT USAGE ON SCHEMA {} TO {}").format(
+                        sql.Identifier(self.storage.schema), sql.Identifier(role["rolname"])
+                    )
+                )
+            db.commit()
+        self.storage.initialize()
+        for role in roles:
+            self.assertFalse(self.row(
+                "SELECT has_schema_privilege(?, ?, 'USAGE')",
+                (role["rolname"], self.storage.schema),
+            )[0])
 
     def test_submission_grade_and_notification(self):
         classroom, _ = self.setup_class()

@@ -2,8 +2,9 @@ __pycache__/
 *.py[cod]
 data/
 .venv/
-
 .env
+.env.*
+!.env.example
 .progress-state.json
+.progress-state.tmp
 .progress-tracker.lock
-stms/web.py.bak
