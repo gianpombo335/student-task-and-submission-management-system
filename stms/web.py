@@ -1,10 +1,11 @@
-"""Server-rendered LAN application backed by PostgreSQL."""
+"""Server-rendered LAN application. No external services or JavaScript required."""
 
 import hashlib
 import hmac
 import math
 import re
 import secrets
+import psycopg
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -14,8 +15,6 @@ from html import escape
 from http.cookies import SimpleCookie
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlencode
-
-import psycopg
 
 from .storage import hash_password, now, validate_password, validate_username, verify_password
 
@@ -251,15 +250,16 @@ class Application:
             <main class="container">{alert}{content}</main><footer class="footer">Classwork · Your classroom, organized locally</footer></body></html>'''
         links = [("/dashboard", "Dashboard")]
         if user["role"] == "student":
-            links += [("/classes", "My classes"), ("/activities", "My tasks"), ("/grades", "Grades & feedback"), ("/classes/join", "Join a class")]
+            links += [("/classes", "My classes"), ("/activities", "My tasks"), ("/submitted", "Submitted work"), ("/grades", "Grades & feedback"),
+                      ("/notifications", "Notifications"), ("/classes/join", "Join a class"), ("/settings", "Settings")]
         else:
-            links += [("/teacher/activities", "My activities"), ("/teacher/submissions", "Submissions"), ("/teacher/students", "Students"),
-                      ("/classes/create", "New class"), ("/notifications", "Notifications")]
+            links += [("/teacher/activities", "My activities"), ("/teacher/create", "Create activity"), ("/teacher/submissions", "Submissions"),
+                      ("/teacher/students", "Students"), ("/teacher/feedback", "Feedback"), ("/notifications", "Notifications"), ("/settings", "Settings")]
         nav_items = "".join(f'<a href="{h}"{" class=\'active\'" if req.path == h else ""}>{t}</a>' for h, t in links)
-        return head + f'''<body><div class="app"><aside class="sidebar">{brand}<nav aria-label="Main navigation">{nav_items}</nav></aside>
-            <div class="main"><header class="topbar"><div class="topbar-inner"><div class="account"><span class="avatar">{e(user["username"][:1].upper())}</span>
+        return head + f'''<body><div class="app"><aside class="sidebar">{brand}<nav aria-label="Main navigation">{nav_items}</nav><form class="sidebar-logout" method="post" action="/logout">{req.csrf_field()}<button type="submit">Logout</button></form></aside>
+            <div class="main"><header class="topbar"><div class="topbar-inner"><div class="account"><a class="bell" href="/notifications" title="Notifications">🔔</a><span class="avatar">{e(user["username"][:1].upper())}</span>
             <span>{e(user["username"])} <small>{e(user["role"])}</small></span>
-            <form method="post" action="/logout">{req.csrf_field()}<button class="link-button" type="submit">Log out</button></form></div></div></header>
+            </div></div></header>
             <main class="container">{alert}{content}</main></div></div></body></html>'''
 
     def html(self, req, title, content):
@@ -295,10 +295,12 @@ class Application:
             return self.student_classes(req)
         if path == "/activities" and req.method == "GET":
             return self.student_activities(req)
-        pages = {"/teacher/activities": self.teacher_activities, "/teacher/submissions": self.teacher_submissions,
-                 "/teacher/students": self.teacher_students, "/grades": self.grades}
+        pages = {"/teacher/activities": self.teacher_activities, "/teacher/submissions": self.teacher_submissions, "/teacher/students": self.teacher_students,
+                 "/teacher/create": self.teacher_create, "/teacher/feedback": self.teacher_feedback, "/grades": self.grades, "/submitted": self.submitted_work}
         if path in pages and req.method == "GET":
             return pages[path](req)
+        if path == "/settings":
+            return self.settings(req)
         if path == "/notifications" and req.method == "GET":
             return self.notifications(req)
         match = re.fullmatch(r"/classes/(\d+)/approve/(\d+)", path)
@@ -402,7 +404,7 @@ class Application:
                                      (username, hash_password(password), now()))
             except psycopg.errors.UniqueViolation:
                 raise Problem("That username is already taken.")
-            self.new_session(req, cur.fetchone()["id"])
+            self.new_session(req, cur.fetchone()[0])
             return notice("/dashboard", "Account created. Ask your teacher for a class code.")
         body = f'''<section class="auth-card"><div class="eyebrow">STUDENT ACCOUNT</div><h1>Create your account</h1>
             <p class="muted">Your teacher will approve your class request.</p>
@@ -466,7 +468,7 @@ class Application:
                LEFT JOIN submissions s ON s.id = (SELECT MAX(s2.id) FROM submissions s2
                    WHERE s2.activity_id = a.id AND s2.student_id = en.student_id)
                LEFT JOIN feedback f ON f.submission_id = s.id
-                WHERE a.deleted_at IS NULL AND (CAST(? AS BIGINT) IS NULL OR c.id = ?) AND (a.target_mode = 'all' OR EXISTS
+               WHERE a.deleted_at IS NULL AND (CAST(? AS BIGINT) IS NULL OR c.id = ?) AND (a.target_mode = 'all' OR EXISTS
                    (SELECT 1 FROM activity_targets t WHERE t.activity_id = a.id AND t.student_id = en.student_id))
                ORDER BY a.deadline, a.id DESC""", (req.user["id"], class_id, class_id)
         ).fetchall()
@@ -521,7 +523,7 @@ class Application:
                LEFT JOIN feedback f ON f.submission_id = s.id
                WHERE en.class_id = ? AND en.status = 'approved'
                  AND (? = 'all' OR EXISTS (SELECT 1 FROM activity_targets t WHERE t.activity_id = ? AND t.student_id = u.id))
-                ORDER BY lower(u.username)""",
+               ORDER BY lower(u.username)""",
             (activity["id"], activity["class_id"], activity["target_mode"], activity["id"])
         ).fetchall()
 
@@ -550,7 +552,8 @@ class Application:
                 <section class="section"><div class="section-heading"><div><h2>Coming up</h2>
                 <p class="muted">Overdue and due within the next 7 days</p></div><a href="/activities">View all tasks →</a></div>
                 {self.task_cards(upcoming)}</section><section class="section"><div class="section-heading"><h2>Your classes</h2><a href="/classes">View all classes →</a></div>
-                <div class="chips">{classes or '<span class="muted">No classes yet. Join with a code from your teacher.</span>'}</div></section>'''
+                <div class="chips">{classes or '<span class="muted">No classes yet. Join with a code from your teacher.</span>'}</div></section>
+                <section class="section"><div class="section-heading"><h2>Recent activity</h2><a href="/notifications">View all →</a></div>{self.student_feed(req, 5)}</section>'''
             return self.html(req, "Dashboard", body)
         classes = req.db.execute("SELECT * FROM classes WHERE teacher_id = ? ORDER BY name", (req.user["id"],)).fetchall()
         activities = req.db.execute(
@@ -566,14 +569,15 @@ class Application:
         cards = "".join(f'''<a class="class-card" href="/classes/{c["id"]}"><span class="class-icon">▦</span>
             <div><strong>{e(c["name"])}</strong><p class="muted">Class code: {e(c["join_code"])}</p></div><span class="arrow">→</span></a>''' for c in classes)
         body = f'''<div class="page-heading"><div><div class="eyebrow">TEACHER DASHBOARD</div><h1>{greeting()}, {e(req.user["username"])}!</h1>
-            <p class="muted">Here is an overview of your classroom activities.</p></div><a class="button" href="/classes/create">+ New class</a></div>
+            <p class="muted">A clear view of your classroom activity.</p></div><a class="button" href="/classes/create">+ New class</a></div>
             <div class="stats"><div class="stat"><span>Active activities</span><strong>{len(activities)}</strong></div>
             <div class="stat ok"><span>Submitted</span><strong>{submitted}</strong></div>
             <div class="stat warn"><span>Pending submissions</span><strong>{pending}</strong></div>
             <div class="stat"><span>Unread notifications</span><strong>{unread}</strong></div></div>
             <div class="two-column section"><section><div class="section-heading"><div><h2>Your classes</h2><p class="muted">Manage students and activities.</p></div></div>
             <div class="class-grid">{cards or '<div class="empty">Create your first class to get started.</div>'}</div></section>
-            <aside><div class="panel"><h2>Quick actions</h2><div class="form-stack"><a class="button" href="/classes/create">+ Create new class</a>
+            <aside><div class="panel"><h2>Quick actions</h2><div class="form-stack"><a class="button" href="/teacher/create">+ Create New Activity</a>
+            <a class="button secondary" href="/classes/create">+ Create new class</a>
             <a class="button secondary" href="/teacher/submissions">View all submissions</a>
             <a class="button secondary" href="/teacher/activities">View activities</a></div></div></aside></div>
             <section class="section"><div class="section-heading"><h2>Recent submissions</h2><a href="/teacher/submissions">View all →</a></div>
@@ -657,7 +661,7 @@ class Application:
                  f'<a href="/activities/{r["id"]}">View</a> · <a href="/activities/{r["id"]}/edit">Edit</a> · <a href="/activities/{r["id"]}/delete">Delete</a>']
                 for r in rows]
         return self.html(req, "My activities", f'''<div class="page-heading"><div><h1>My activities</h1><p class="muted">Everything you have assigned.</p></div>
-            <a class="button" href="/dashboard">+ Create activity (open a class)</a></div>
+            <a class="button" href="/teacher/create">+ Create activity</a></div>
             <form class="filter-bar" method="get"><label>Search activities<input name="q" value="{e(q)}" placeholder="Activity title"></label><button>Search</button></form>
             <section class="section">{self.table(["Title", "Class", "Type", "Deadline", "Submitted", "Status", "Actions"], data, "No activities yet.")}</section>''')
 
@@ -698,6 +702,86 @@ class Application:
         return self.html(req, "Grades & feedback", f'''<div class="page-heading"><div><h1>Grades &amp; feedback</h1><p class="muted">Scores and comments from your teachers.</p></div></div>
             <div class="stats">{stats}</div><section class="section">{self.table(["Activity", "Submitted", "Score", "Maximum", "Feedback"], data, "No graded work yet.")}</section>''')
 
+    def student_feed(self, req, limit=None):
+        cutoff = (datetime.now(timezone.utc) + timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        events = []
+        for t in self.tasks(req):
+            link = f'/activities/{t["id"]}'
+            events.append((t["created_at"], "🆕", f'New activity published: {t["title"]}', link))
+            if t["submission_id"]:
+                events.append((t["submitted_at"], "✅", f'You submitted {t["title"]}', link))
+            elif now() <= t["deadline"] <= cutoff:
+                events.append((t["deadline"], "⏰", f'Upcoming deadline: {t["title"]}', link))
+            if t["returned_at"]:
+                events.append((t["returned_at"], "💬", f'Feedback received on {t["title"]}', link))
+        events = sorted(events, reverse=True)[:limit] if limit else sorted(events, reverse=True)
+        rows = "".join(f'<a class="simple-row" href="{l}"><span>{i} {e(text)}</span><span class="meta">{e(display_time(ts))}</span></a>'
+                       for ts, i, text, l in events)
+        return f'<div class="list">{rows}</div>' if rows else '<div class="empty">No activity yet.</div>'
+
+    def student_notifications(self, req):
+        return self.html(req, "Notifications", f'''<div class="page-heading"><div><h1>Notifications</h1>
+            <p class="muted">New activities, deadlines, submissions and feedback.</p></div></div>{self.student_feed(req, 30)}''')
+
+    def submitted_work(self, req):
+        self.require(req, "student")
+        rows = []
+        for t in self.tasks(req):
+            if not t["submission_id"]:
+                continue
+            status, late = self.task_status(t)
+            badge = f'<span class="badge {"info" if status == "Returned" else "success"}">{status}</span>' + ('<span class="badge danger-badge">Late</span>' if late else "")
+            grade = "—" if t["grade"] is None else f'{t["grade"]:g} / {t["max_score"]:g}'
+            action = f'<a href="/activities/{t["id"]}">View</a>' + (f' · <a href="/activities/{t["id"]}">Resubmit</a>' if t["allow_resubmit"] else "")
+            rows.append([f'<strong>{e(t["title"])}</strong>', e(display_time(t["submitted_at"])), badge, grade, action])
+        return self.html(req, "Submitted work", f'''<div class="page-heading"><div><h1>Submitted work</h1>
+            <p class="muted">Track everything you have handed in.</p></div></div>{self.table(["Activity", "Submitted", "Status", "Grade", "Action"], rows, "You have not submitted anything yet.")}''')
+
+    def teacher_create(self, req):
+        self.require(req, "teacher")
+        classes = req.db.execute("SELECT * FROM classes WHERE teacher_id = ? ORDER BY name", (req.user["id"],)).fetchall()
+        if len(classes) == 1:
+            return redirect(f'/classes/{classes[0]["id"]}/activities/new')
+        cards = "".join(f'''<a class="class-card" href="/classes/{c["id"]}/activities/new"><span class="class-icon">▦</span>
+            <div><strong>{e(c["name"])}</strong><p class="muted">Create an activity in this class</p></div><span class="arrow">→</span></a>''' for c in classes)
+        empty = '<div class="empty">Create a class first, then add activities to it.</div>'
+        return self.html(req, "Create activity", f'''<div class="page-heading"><div><h1>Create activity</h1>
+            <p class="muted">Choose the class this activity is for.</p></div></div><div class="class-grid">{cards or empty}</div>''')
+
+    def teacher_feedback(self, req):
+        self.require(req, "teacher")
+        rows = req.db.execute(
+            """SELECT s.id, u.username, a.title, a.max_score, f.grade, f.comments, f.returned_at
+               FROM feedback f JOIN submissions s ON s.id = f.submission_id JOIN activities a ON a.id = s.activity_id
+               JOIN classes c ON c.id = a.class_id JOIN users u ON u.id = s.student_id
+               WHERE c.teacher_id = ? AND a.deleted_at IS NULL ORDER BY f.returned_at DESC""", (req.user["id"],)).fetchall()
+        data = [[e(r["username"]), e(r["title"]), "—" if r["grade"] is None else f'{r["grade"]:g} / {r["max_score"]:g}',
+                 f'<span class="prewrap">{e(r["comments"]) or "—"}</span>', e(display_time(r["returned_at"])),
+                 f'<a href="/submissions/{r["id"]}/review">Edit</a>'] for r in rows]
+        return self.html(req, "Feedback", f'''<div class="page-heading"><div><h1>Feedback</h1>
+            <p class="muted">Grades and comments you have returned.</p></div></div>{self.table(["Student", "Activity", "Grade", "Feedback", "Returned", ""], data, "No feedback returned yet.")}''')
+
+    def settings(self, req):
+        if req.method == "POST":
+            current, new, confirm = req.get("current"), req.get("new"), req.get("confirm")
+            row = req.db.execute("SELECT password_hash FROM users WHERE id = ?", (req.user["id"],)).fetchone()
+            if len(current) > 200 or not verify_password(current, row["password_hash"]):
+                raise Problem("Your current password is incorrect.")
+            if not validate_password(new):
+                raise Problem("Password must be 10–200 characters.")
+            if new != confirm:
+                raise Problem("Passwords do not match.")
+            req.db.execute("UPDATE users SET password_hash = ? WHERE id = ?", (hash_password(new), req.user["id"]))
+            return notice("/settings", "Password changed.")
+        return self.html(req, "Settings", f'''<div class="narrow"><h1>Settings</h1><p class="muted">Your profile and password.</p>
+            <section class="panel form-stack"><h2>Profile</h2><label>Username<input value="{e(req.user["username"])}" disabled></label>
+            <label>Role<input value="{e(req.user["role"].capitalize())}" disabled></label></section>
+            <form method="post" class="panel form-stack">{req.csrf_field()}<h2>Change password</h2>
+            <label>Current password<input type="password" name="current" required autocomplete="current-password"></label>
+            <label>New password<input type="password" name="new" required minlength="10" maxlength="200" autocomplete="new-password"></label>
+            <label>Confirm new password<input type="password" name="confirm" required minlength="10" maxlength="200" autocomplete="new-password"></label>
+            <button>Save changes</button></form></div>''')
+
     def create_class(self, req):
         self.require(req, "teacher")
         if req.method == "POST":
@@ -707,7 +791,7 @@ class Application:
             code = secrets.token_hex(4).upper()
             cur = req.db.execute("INSERT INTO classes(teacher_id, name, join_code, created_at) VALUES (?, ?, ?, ?) RETURNING id",
                                  (req.user["id"], name, code, now()))
-            return notice(f"/classes/{cur.fetchone()['id']}", "Class created. Share the code with your students.")
+            return notice(f"/classes/{cur.fetchone()[0]}", "Class created. Share the code with your students.")
         return self.html(req, "Create class", f'''<div class="narrow"><a class="back" href="/dashboard">← Dashboard</a><h1>Create a class</h1>
             <p class="muted">A private class code will be generated for your students.</p>
             <form method="post" class="panel form-stack">{req.csrf_field()}
@@ -985,7 +1069,7 @@ class Application:
                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id""",
                     (class_id, title, kind, instructions, deadline, max_score, mode, int(req.get("allow_resubmit") == "yes"), now())
                 )
-                activity_id = cur.fetchone()["id"]
+                activity_id = cur.fetchone()[0]
             if mode == "selected":
                 req.db.executemany("INSERT INTO activity_targets(activity_id, student_id) VALUES (?, ?)", [(activity_id, sid) for sid in targets])
             return notice(f"/activities/{activity_id}", "Activity saved.")
@@ -1050,6 +1134,11 @@ class Application:
                     status = "Overdue" if activity["deadline"] < now() else "Pending"
                     action = "—"
                 rows.append(f'<tr><td>{e(student["username"])}</td><td>{e(status)}</td><td>{e(display_time(student["submitted_at"]))}</td><td>{action}</td></tr>')
+            total = len(students)
+            done = sum(x["submission_id"] is not None for x in students)
+            stats = "".join(f'<div class="stat {c}"><span>{t}</span><strong>{n}</strong></div>' for t, n, c in (
+                ("Total students", total, ""), ("Submitted", done, "ok"), ("Pending", total - done, "warn"),
+                ("Late", sum(bool(x["is_late"]) for x in students), "bad")))
             all_submissions = req.db.execute(
                 """SELECT s.id, s.submitted_at, u.username FROM submissions s JOIN users u ON u.id=s.student_id
                    WHERE s.activity_id=? ORDER BY s.id DESC""", (activity_id,)
@@ -1058,7 +1147,7 @@ class Application:
             content = f'''<a class="back" href="/classes/{activity["class_id"]}">← {e(activity["class_name"])}</a>
                 <div class="page-heading"><div>{info}</div><div class="actions"><a class="button secondary" href="/activities/{activity_id}/edit">Edit</a>
                 <a class="button danger-outline" href="/activities/{activity_id}/delete">Delete</a></div></div>
-                <section class="section"><h2>Submission tracking</h2><div class="table-wrap"><table><thead><tr><th>Student</th><th>Status</th><th>Submitted</th><th></th></tr></thead>
+                <div class="stats section">{stats}</div><section class="section"><h2>Submission tracking</h2><div class="table-wrap"><table><thead><tr><th>Student</th><th>Status</th><th>Submitted</th><th></th></tr></thead>
                 <tbody>{"".join(rows) or '<tr><td colspan="4">No assigned students yet.</td></tr>'}</tbody></table></div></section>
                 <section class="section"><h2>All submission versions</h2><ul>{history or '<li class="muted">No submissions yet.</li>'}</ul></section>'''
             return self.html(req, activity["title"], content)
@@ -1107,8 +1196,8 @@ class Application:
 
     def submit(self, req, activity_id):
         self.require(req, "student")
-        # Lock the activity through commit so concurrent submissions and edits
-        # cannot bypass a disabled resubmission setting.
+        # Serialize the eligibility check and insert so simultaneous requests cannot
+        # bypass a disabled resubmission setting.
         req.db.execute("SELECT id FROM activities WHERE id = ? FOR UPDATE", (activity_id,))
         activity = self.activity(req, activity_id)
         previous = req.db.execute("SELECT 1 FROM submissions WHERE activity_id = ? AND student_id = ? LIMIT 1",
@@ -1128,7 +1217,7 @@ class Application:
             (activity_id, req.user["id"], answer, stored, filename if stored else None, timestamp, int(timestamp > activity["deadline"]))
         )
         req.db.execute("INSERT INTO notifications(teacher_id, submission_id, created_at) VALUES (?, ?, ?)",
-                       (activity["teacher_id"], cur.fetchone()["id"], timestamp))
+                       (activity["teacher_id"], cur.fetchone()[0], timestamp))
         return notice(f"/activities/{activity_id}", "Your work was submitted.")
 
     def submission_for(self, req, submission_id):
@@ -1204,6 +1293,8 @@ class Application:
             <p class="muted">Returning makes this grade and feedback visible to the student.</p><button>Return to student</button></form></div>''')
 
     def notifications(self, req):
+        if req.user["role"] == "student":
+            return self.student_notifications(req)
         self.require(req, "teacher")
         notifications = req.db.execute(
             """SELECT n.*, s.activity_id, u.username, a.title, a.deleted_at
