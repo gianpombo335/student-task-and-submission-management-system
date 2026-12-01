@@ -259,8 +259,12 @@ class Application:
         else:
             links += [("/teacher/activities", "My activities"), ("/teacher/create", "Create activity"), ("/teacher/submissions", "Submissions"),
                       ("/teacher/students", "Students"), ("/teacher/feedback", "Feedback"), ("/notifications", "Notifications"), ("/settings", "Settings")]
+ frontend-clean
         nav_items = "".join(
             '<a href="{}"{}>{}</a>'.format(h, ' class="active"' if req.path == h else "", t) for h, t in links)
+
+        nav_items = "".join(f'<a href="{h}"{" class=\'active\'" if req.path == h else ""}>{t}</a>' for h, t in links)
+ master
         return head + f'''<body><div class="app"><aside class="sidebar">{brand}<nav aria-label="Main navigation">{nav_items}</nav><form class="sidebar-logout" method="post" action="/logout">{req.csrf_field()}<button type="submit">Logout</button></form></aside>
             <div class="main"><header class="topbar"><div class="topbar-inner"><div class="account"><a class="bell" href="/notifications" title="Notifications">🔔</a><span class="avatar">{e(user["username"][:1].upper())}</span>
             <span>{e(user["username"])} <small>{e(user["role"])}</small></span>
