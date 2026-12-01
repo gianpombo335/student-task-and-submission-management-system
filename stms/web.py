@@ -225,25 +225,26 @@ class Application:
 
     def page(self, req, title, content):
         user = req.user if req else None
-        navigation = ""
-        if user:
-            nav_items = '<a href="/dashboard">Dashboard</a>'
-            if user["role"] == "student":
-                nav_items += '<a href="/activities">My tasks</a><a href="/classes/join">Join a class</a>'
-            else:
-                nav_items += '<a href="/classes/create">New class</a><a href="/notifications">Notifications</a>'
-            navigation = f'''<nav aria-label="Main navigation">{nav_items}</nav>
-                <div class="account"><span>{e(user["username"])} <small>{e(user["role"])}</small></span>
-                <form method="post" action="/logout">{req.csrf_field()}<button class="link-button" type="submit">Log out</button></form></div>'''
-        else:
-            navigation = '<nav><a href="/login">Log in</a><a href="/register">Student registration</a></nav>'
         message = req.query_value("notice") if req else ""
         alert = f'<div class="alert success" role="status">{e(message)}</div>' if message else ""
-        return f'''<!doctype html><html lang="en"><head><meta charset="utf-8">
+        head = f'''<!doctype html><html lang="en"><head><meta charset="utf-8">
             <meta name="viewport" content="width=device-width, initial-scale=1">
-            <title>{e(title)} · Classwork</title><link rel="stylesheet" href="/static/style.css"></head>
-            <body><header class="topbar"><div class="topbar-inner"><a class="brand" href="/"><span class="brand-mark">C</span>Classwork</a>{navigation}</div></header>
+            <title>{e(title)} · Classwork</title><link rel="stylesheet" href="/static/style.css"></head>'''
+        brand = '<a class="brand" href="/"><span class="brand-mark">C</span>Classwork</a>'
+        if not user:
+            return head + f'''<body><header class="topbar"><div class="topbar-inner">{brand}<nav><a href="/login">Log in</a><a href="/register">Student registration</a></nav></div></header>
             <main class="container">{alert}{content}</main><footer class="footer">Classwork · Your classroom, organized locally</footer></body></html>'''
+        links = [("/dashboard", "Dashboard")]
+        if user["role"] == "student":
+            links += [("/activities", "My tasks"), ("/classes/join", "Join a class")]
+        else:
+            links += [("/classes/create", "New class"), ("/notifications", "Notifications")]
+        nav_items = "".join(f'<a href="{h}"{" class=\'active\'" if req.path == h else ""}>{t}</a>' for h, t in links)
+        return head + f'''<body><div class="app"><aside class="sidebar">{brand}<nav aria-label="Main navigation">{nav_items}</nav></aside>
+            <div class="main"><header class="topbar"><div class="topbar-inner"><div class="account"><span class="avatar">{e(user["username"][:1].upper())}</span>
+            <span>{e(user["username"])} <small>{e(user["role"])}</small></span>
+            <form method="post" action="/logout">{req.csrf_field()}<button class="link-button" type="submit">Log out</button></form></div></div></header>
+            <main class="container">{alert}{content}</main></div></div></body></html>'''
 
     def html(self, req, title, content):
         return ("200 OK", [("Content-Type", "text/html; charset=utf-8")], self.page(req, title, content).encode("utf-8"))
@@ -428,9 +429,9 @@ class Application:
         for task in tasks:
             status, late = self.task_status(task)
             late_label = "Overdue" if not task["submission_id"] else "Late"
-            badge = f'<span class="badge {"warning" if late else "neutral"}">{e(late_label if late else status)}</span>'
+            badge = f'<span class="badge {"danger-badge" if late else {"Pending": "warning", "Submitted": "success", "Returned": "info"}.get(status, "neutral")}">{e(late_label if late else status)}</span>'
             if late and task["submission_id"]:
-                badge += f'<span class="badge neutral">{e(status)}</span>'
+                badge += f'<span class="badge {"info" if status == "Returned" else "success"}">{e(status)}</span>'
             cards.append(f'''<a class="task-row" href="/activities/{task["id"]}"><div>
                 <strong>{e(task["title"])}</strong><div class="meta">{e(task["class_name"])} · {e(task["kind"])} · Due {e(display_time(task["deadline"]))}</div></div>
                 <div class="badges">{badge}<span class="arrow" aria-hidden="true">→</span></div></a>''')
