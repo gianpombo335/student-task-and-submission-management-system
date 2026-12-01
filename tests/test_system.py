@@ -1,16 +1,18 @@
 import io
+import os
 import re
-import sqlite3
+import secrets
 import tempfile
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime, timedelta
-from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 from urllib.request import urlopen
 from wsgiref.simple_server import make_server
+
+from psycopg import sql
 
 from app import QuietHandler, ThreadedServer
 from stms.storage import Storage, verify_password
@@ -85,10 +87,19 @@ class Client:
         return response
 
 
+@unittest.skipUnless(os.environ.get("STMS_TEST_DATABASE_URL"), "Set STMS_TEST_DATABASE_URL for PostgreSQL integration tests")
 class SystemTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
-        self.storage = Storage(self.temp.name)
+        self.addCleanup(self.temp.cleanup)
+        self.storage = Storage(
+            self.temp.name,
+            url=os.environ["STMS_TEST_DATABASE_URL"],
+            schema="stms_test_" + secrets.token_hex(8),
+            sslmode=os.environ.get("STMS_TEST_SSLMODE", "require"),
+        )
+        self.addCleanup(self.drop_test_schema)
+        self.storage.initialize()
         self.storage.create_user("teacher", "password123", "teacher")
         self.app = Application(self.storage)
         self.teacher = Client(self.app)
@@ -96,8 +107,13 @@ class SystemTests(unittest.TestCase):
         self.assertEqual(self.teacher.login("teacher")["status"], 303)
         self.assertEqual(self.student.register("student")["status"], 303)
 
-    def tearDown(self):
-        self.temp.cleanup()
+    def drop_test_schema(self):
+        # Only the randomly named schema created by this test is removed.
+        with closing(self.storage.connect()) as db:
+            db.connection.execute(
+                sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sql.Identifier(self.storage.schema))
+            )
+            db.commit()
 
     def row(self, query, params=()):
         with closing(self.storage.connect()) as db:
@@ -133,6 +149,7 @@ class SystemTests(unittest.TestCase):
         self.assertEqual(Client(self.app).get("/dashboard")["status"], 401)
         duplicate = Client(self.app)
         self.assertEqual(duplicate.register("Student")["status"], 400)
+        self.assertEqual(Client(self.app).login("TEACHER")["status"], 303)
         self.assertEqual(Client(self.app).login("teacher", "wrong-password")["status"], 400)
         stolen_cookie = self.student.cookie
         self.assertEqual(self.student.post("/logout")["status"], 303)
@@ -261,20 +278,44 @@ class SystemTests(unittest.TestCase):
         self.assertEqual(self.teacher.post(f'/resources/{resource["id"]}/restore')["status"], 303)
         self.assertEqual(self.student.get(download_url)["body"], b"private class resource")
 
-    def test_existing_database_is_extended_without_losing_data(self):
-        with tempfile.TemporaryDirectory() as directory:
-            db_path = Path(directory) / "stms.sqlite3"
-            with closing(sqlite3.connect(db_path)) as db:
-                db.execute("""CREATE TABLE users(id INTEGER PRIMARY KEY, username TEXT NOT NULL COLLATE NOCASE UNIQUE,
-                           password_hash TEXT NOT NULL, role TEXT NOT NULL, created_at TEXT NOT NULL)""")
-                db.execute("INSERT INTO users VALUES (7, 'existing', 'hash', 'student', '2026-01-01')")
-                db.commit()
-            storage = Storage(directory)
-            Storage(directory)
-            with closing(storage.connect()) as db:
-                self.assertEqual(db.execute("SELECT username FROM users WHERE id=7").fetchone()[0], "existing")
-                self.assertIsNotNone(db.execute("SELECT name FROM sqlite_master WHERE name='announcements'").fetchone())
-                self.assertIsNotNone(db.execute("SELECT name FROM sqlite_master WHERE name='class_resources'").fetchone())
+    def test_database_initialization_is_idempotent(self):
+        self.storage.initialize()
+        self.storage.initialize()
+        self.assertEqual(self.row("SELECT username FROM users WHERE username = ?", ("teacher",))[0], "teacher")
+        self.assertEqual(self.row("SELECT COUNT(*) FROM announcements")[0], 0)
+        self.assertEqual(self.row("SELECT COUNT(*) FROM class_resources")[0], 0)
+        self.assertFalse(self.row(
+            """SELECT EXISTS (SELECT 1 FROM pg_namespace n CROSS JOIN LATERAL aclexplode(n.nspacl) a
+                              WHERE n.nspname = ? AND a.grantee = 0 AND a.privilege_type = 'USAGE')""",
+            (self.storage.schema,),
+        )[0])
+
+    def test_connection_uses_tls_when_required(self):
+        if self.storage.sslmode == "disable":
+            self.skipTest("TLS is disabled for this local test server")
+        with closing(self.storage.connect()) as db:
+            self.assertTrue(db.connection.pgconn.ssl_in_use)
+
+    def test_initialization_revokes_browser_role_access(self):
+        with closing(self.storage.connect()) as db:
+            roles = db.execute(
+                "SELECT rolname FROM pg_catalog.pg_roles WHERE rolname IN ('anon', 'authenticated')"
+            ).fetchall()
+            if not roles:
+                self.skipTest("Supabase browser roles are not present in this test database")
+            for role in roles:
+                db.connection.execute(
+                    sql.SQL("GRANT USAGE ON SCHEMA {} TO {}").format(
+                        sql.Identifier(self.storage.schema), sql.Identifier(role["rolname"])
+                    )
+                )
+            db.commit()
+        self.storage.initialize()
+        for role in roles:
+            self.assertFalse(self.row(
+                "SELECT has_schema_privilege(?, ?, 'USAGE')",
+                (role["rolname"], self.storage.schema),
+            )[0])
 
     def test_submission_grade_and_notification(self):
         classroom, _ = self.setup_class()

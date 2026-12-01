@@ -1,13 +1,14 @@
-"""Command-line entry point for the local Classwork server."""
+"""Command-line entry point for the Classwork server."""
 
 import argparse
 import getpass
 import os
-import sqlite3
 import sys
 from pathlib import Path
 from socketserver import ThreadingMixIn
 from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
+
+import psycopg
 
 from stms.progress import ProgressTracker
 from stms.storage import Storage
@@ -27,9 +28,9 @@ class QuietHandler(WSGIRequestHandler):
 def main():
     parser = argparse.ArgumentParser(description="Classwork: local task and submission management")
     parser.add_argument("--data-dir", default=os.environ.get("STMS_DATA_DIR", str(Path(__file__).parent / "data")),
-                        help="directory for the SQLite database and uploads")
+                        help="directory for local uploads")
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("init-db", help="create the database and upload directory")
+    commands.add_parser("init-db", help="initialize the Supabase database schema")
     commands.add_parser("create-teacher", help="interactively create a teacher account")
     commands.add_parser("track-progress", help="track project changes while the server is stopped")
     serve = commands.add_parser("serve", help="run the local web server")
@@ -49,9 +50,18 @@ def main():
         finally:
             tracker.stop()
         return 0
-    storage = Storage(args.data_dir)
+    try:
+        storage = Storage(args.data_dir)
+    except (ValueError, OSError) as error:
+        print(f"Configuration error: {error}", file=sys.stderr)
+        return 1
     if args.command == "init-db":
-        print(f"Database ready: {storage.db_path}")
+        try:
+            storage.initialize()
+        except psycopg.Error:
+            print("Could not initialize the database. Check the connection string, network, and database permissions.", file=sys.stderr)
+            return 1
+        print("Supabase database ready.")
     elif args.command == "create-teacher":
         username = input("Teacher username: ").strip()
         password = getpass.getpass("Password (at least 10 characters): ")
@@ -61,13 +71,24 @@ def main():
             return 1
         try:
             storage.create_user(username, password, "teacher")
-        except (ValueError, sqlite3.IntegrityError) as error:
+        except ValueError as error:
             print(f"Could not create teacher: {error}", file=sys.stderr)
+            return 1
+        except psycopg.errors.UniqueViolation:
+            print("Could not create teacher: that username is already taken.", file=sys.stderr)
+            return 1
+        except psycopg.Error:
+            print("Could not create teacher. Check the database connection and run init-db first.", file=sys.stderr)
             return 1
         print("Teacher account created.")
     else:
         if not 1 <= args.port <= 65535:
             parser.error("port must be between 1 and 65535")
+        try:
+            storage.check()
+        except psycopg.Error:
+            print("Database unavailable or not initialized. Check the connection and run init-db.", file=sys.stderr)
+            return 1
         app = Application(storage)
         tracking = tracker.start()
         if not tracking:

@@ -2,7 +2,7 @@
 
 ## Architecture
 
-A browser sends ordinary HTML form requests to a Python WSGI server on the LAN. The server renders HTML, checks permissions, and stores data in SQLite and the local upload directory. CSS is local. No external network service, third-party dependency, or separate JSON/REST API is used.
+A browser sends ordinary HTML form requests to a Python WSGI server on the LAN. The server renders HTML, checks permissions, and connects over TLS to Supabase PostgreSQL. Uploaded files and CSS remain local. The server uses psycopg; no browser-facing Supabase API or Supabase Auth is used.
 
 ## User roles
 
@@ -29,7 +29,7 @@ Whole-class activities automatically include students approved later. Selected-s
 | Module | Responsibility |
 |---|---|
 | Command line (`app.py`) | Initialize storage, create teacher accounts, and start the server. |
-| Storage (`stms/storage.py`) | SQLite schema, password hashing, account creation, and local file storage. |
+| Storage (`stms/storage.py`) | PostgreSQL schema and connections, password hashing, account creation, and local file storage. |
 | Web application (`stms/web.py`) | Sessions, authorization, forms, dashboards, classes, activities, submissions, grading, and notifications. |
 | Presentation (`stms/static/style.css`) | Local responsive styling. |
 | Progress tracking (`stms/progress.py`) | Monitor project files and append timestamped feature-area entries to `progress.md`. |
@@ -51,7 +51,7 @@ Whole-class activities automatically include students approved later. Selected-s
 | `announcements` | Class, title, message, creation/update timestamps, deletion time. |
 | `class_resources` | Class, title, description, local file reference, original file name, creation/deletion timestamps. |
 
-Uploads are stored separately from the database with generated names; access is checked before download.
+Uploads are stored separately from the database with generated names; access is checked before download. The `stms` PostgreSQL schema is private and must not be exposed to Supabase's browser API roles.
 
 Class pages are accessible only to the owning teacher and approved students. Student pages show approved members' usernames but not pending requests, class codes, other students' submissions, or activities not assigned to the viewer. Announcements and resources can be soft-deleted and restored by the owning teacher.
 

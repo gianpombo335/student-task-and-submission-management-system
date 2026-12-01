@@ -1,11 +1,10 @@
-"""Server-rendered LAN application. No external services or JavaScript required."""
+"""Server-rendered LAN application backed by PostgreSQL."""
 
 import hashlib
 import hmac
 import math
 import re
 import secrets
-import sqlite3
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -15,6 +14,8 @@ from html import escape
 from http.cookies import SimpleCookie
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlencode
+
+import psycopg
 
 from .storage import hash_password, now, validate_password, validate_username, verify_password
 
@@ -140,7 +141,16 @@ class Application:
         self.css = (Path(__file__).parent / "static" / "style.css").read_bytes()
 
     def __call__(self, environ, start_response):
-        db = self.storage.connect()
+        try:
+            db = self.storage.connect()
+        except psycopg.Error:
+            body = b"Database unavailable. Please contact the system operator."
+            start_response("503 Service Unavailable", [
+                ("Content-Type", "text/plain; charset=utf-8"),
+                ("Content-Length", str(len(body))),
+                ("Cache-Control", "no-store"),
+            ])
+            return [body]
         req = None
         try:
             req = Request(environ, db)
@@ -348,7 +358,7 @@ class Application:
                 self.failures[key] = failures
             if len(failures) >= 8:
                 raise Problem("Too many attempts. Please wait 10 minutes and try again.", "429 Too Many Requests")
-            user = req.db.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
+            user = req.db.execute("SELECT * FROM users WHERE lower(username) = lower(?)", (username,)).fetchone()
             valid = len(password) <= 200 and verify_password(password, user["password_hash"] if user else self.dummy_password)
             if not user or not valid:
                 with self.failure_lock:
@@ -377,11 +387,11 @@ class Application:
             if password != req.get("confirm_password"):
                 raise Problem("Passwords do not match.")
             try:
-                cur = req.db.execute("INSERT INTO users(username, password_hash, role, created_at) VALUES (?, ?, 'student', ?)",
+                cur = req.db.execute("INSERT INTO users(username, password_hash, role, created_at) VALUES (?, ?, 'student', ?) RETURNING id",
                                      (username, hash_password(password), now()))
-            except sqlite3.IntegrityError:
+            except psycopg.errors.UniqueViolation:
                 raise Problem("That username is already taken.")
-            self.new_session(req, cur.lastrowid)
+            self.new_session(req, cur.fetchone()["id"])
             return notice("/dashboard", "Account created. Ask your teacher for a class code.")
         body = f'''<section class="auth-card"><div class="eyebrow">STUDENT ACCOUNT</div><h1>Create your account</h1>
             <p class="muted">Your teacher will approve your class request.</p>
@@ -445,7 +455,7 @@ class Application:
                LEFT JOIN submissions s ON s.id = (SELECT MAX(s2.id) FROM submissions s2
                    WHERE s2.activity_id = a.id AND s2.student_id = en.student_id)
                LEFT JOIN feedback f ON f.submission_id = s.id
-               WHERE a.deleted_at IS NULL AND (? IS NULL OR c.id = ?) AND (a.target_mode = 'all' OR EXISTS
+                WHERE a.deleted_at IS NULL AND (CAST(? AS BIGINT) IS NULL OR c.id = ?) AND (a.target_mode = 'all' OR EXISTS
                    (SELECT 1 FROM activity_targets t WHERE t.activity_id = a.id AND t.student_id = en.student_id))
                ORDER BY a.deadline, a.id DESC""", (req.user["id"], class_id, class_id)
         ).fetchall()
@@ -500,7 +510,7 @@ class Application:
                LEFT JOIN feedback f ON f.submission_id = s.id
                WHERE en.class_id = ? AND en.status = 'approved'
                  AND (? = 'all' OR EXISTS (SELECT 1 FROM activity_targets t WHERE t.activity_id = ? AND t.student_id = u.id))
-               ORDER BY u.username COLLATE NOCASE""",
+                ORDER BY lower(u.username)""",
             (activity["id"], activity["class_id"], activity["target_mode"], activity["id"])
         ).fetchall()
 
@@ -560,7 +570,7 @@ class Application:
             """SELECT c.id, c.name, en.status, u.username AS teacher_name
                FROM enrollments en JOIN classes c ON c.id = en.class_id
                JOIN users u ON u.id = c.teacher_id WHERE en.student_id = ?
-               ORDER BY c.name COLLATE NOCASE, c.id""", (req.user["id"],)
+               ORDER BY lower(c.name), c.id""", (req.user["id"],)
         ).fetchall()
         cards = []
         for classroom in classes:
@@ -581,9 +591,9 @@ class Application:
             if not 1 <= len(name) <= 100:
                 raise Problem("Class name must be 1–100 characters.")
             code = secrets.token_hex(4).upper()
-            cur = req.db.execute("INSERT INTO classes(teacher_id, name, join_code, created_at) VALUES (?, ?, ?, ?)",
+            cur = req.db.execute("INSERT INTO classes(teacher_id, name, join_code, created_at) VALUES (?, ?, ?, ?) RETURNING id",
                                  (req.user["id"], name, code, now()))
-            return notice(f"/classes/{cur.lastrowid}", "Class created. Share the code with your students.")
+            return notice(f"/classes/{cur.fetchone()['id']}", "Class created. Share the code with your students.")
         return self.html(req, "Create class", f'''<div class="narrow"><a class="back" href="/dashboard">← Dashboard</a><h1>Create a class</h1>
             <p class="muted">A private class code will be generated for your students.</p>
             <form method="post" class="panel form-stack">{req.csrf_field()}
@@ -620,7 +630,7 @@ class Application:
         row = self.teacher_class(req, class_id)
         enrollments = req.db.execute(
             """SELECT en.*, u.username FROM enrollments en JOIN users u ON u.id = en.student_id
-               WHERE en.class_id = ? ORDER BY u.username COLLATE NOCASE""", (class_id,)
+               WHERE en.class_id = ? ORDER BY lower(u.username)""", (class_id,)
         ).fetchall()
         requests = "".join(f'''<div class="simple-row"><span>{e(en["username"])}</span><form method="post" action="/classes/{class_id}/approve/{en["student_id"]}">
             {req.csrf_field()}<button class="small-button">Approve</button></form></div>''' for en in enrollments if en["status"] == "pending")
@@ -651,7 +661,7 @@ class Application:
         classroom = self.visible_class(req, class_id)
         students = req.db.execute(
             """SELECT u.username FROM enrollments en JOIN users u ON u.id = en.student_id
-               WHERE en.class_id = ? AND en.status = 'approved' ORDER BY u.username COLLATE NOCASE""",
+               WHERE en.class_id = ? AND en.status = 'approved' ORDER BY lower(u.username)""",
             (class_id,)
         ).fetchall()
         tasks = self.tasks(req, class_id)
@@ -811,7 +821,7 @@ class Application:
         classroom = self.teacher_class(req, class_id)
         students = req.db.execute(
             """SELECT u.id, u.username FROM enrollments en JOIN users u ON u.id = en.student_id
-               WHERE en.class_id = ? AND en.status = 'approved' ORDER BY u.username COLLATE NOCASE""", (class_id,)
+               WHERE en.class_id = ? AND en.status = 'approved' ORDER BY lower(u.username)""", (class_id,)
         ).fetchall()
         allowed_ids = {s["id"] for s in students}
         current_targets = set()
@@ -853,15 +863,15 @@ class Application:
                        WHERE id=?""",
                     (title, kind, instructions, deadline, max_score, mode, int(req.get("allow_resubmit") == "yes"), activity_id)
                 )
-                req.db.execute("UPDATE submissions SET is_late = (submitted_at > ?) WHERE activity_id = ?", (deadline, activity_id))
+                req.db.execute("UPDATE submissions SET is_late = CASE WHEN submitted_at > ? THEN 1 ELSE 0 END WHERE activity_id = ?", (deadline, activity_id))
                 req.db.execute("DELETE FROM activity_targets WHERE activity_id = ?", (activity_id,))
             else:
                 cur = req.db.execute(
                     """INSERT INTO activities(class_id, title, kind, instructions, deadline, max_score, target_mode, allow_resubmit, created_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id""",
                     (class_id, title, kind, instructions, deadline, max_score, mode, int(req.get("allow_resubmit") == "yes"), now())
                 )
-                activity_id = cur.lastrowid
+                activity_id = cur.fetchone()["id"]
             if mode == "selected":
                 req.db.executemany("INSERT INTO activity_targets(activity_id, student_id) VALUES (?, ?)", [(activity_id, sid) for sid in targets])
             return notice(f"/activities/{activity_id}", "Activity saved.")
@@ -983,10 +993,9 @@ class Application:
 
     def submit(self, req, activity_id):
         self.require(req, "student")
-        # Serialize the eligibility check and insert so simultaneous requests cannot
-        # bypass a disabled resubmission setting.
-        if not req.db.in_transaction:
-            req.db.execute("BEGIN IMMEDIATE")
+        # Lock the activity through commit so concurrent submissions and edits
+        # cannot bypass a disabled resubmission setting.
+        req.db.execute("SELECT id FROM activities WHERE id = ? FOR UPDATE", (activity_id,))
         activity = self.activity(req, activity_id)
         previous = req.db.execute("SELECT 1 FROM submissions WHERE activity_id = ? AND student_id = ? LIMIT 1",
                                   (activity_id, req.user["id"])).fetchone()
@@ -1001,11 +1010,11 @@ class Application:
         timestamp = now()
         cur = req.db.execute(
             """INSERT INTO submissions(activity_id, student_id, answer, file_path, original_filename, submitted_at, is_late)
-               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+               VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id""",
             (activity_id, req.user["id"], answer, stored, filename if stored else None, timestamp, int(timestamp > activity["deadline"]))
         )
         req.db.execute("INSERT INTO notifications(teacher_id, submission_id, created_at) VALUES (?, ?, ?)",
-                       (activity["teacher_id"], cur.lastrowid, timestamp))
+                       (activity["teacher_id"], cur.fetchone()["id"], timestamp))
         return notice(f"/activities/{activity_id}", "Your work was submitted.")
 
     def submission_for(self, req, submission_id):

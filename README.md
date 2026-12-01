@@ -1,12 +1,12 @@
 # Classwork — Student Task and Submission Management System
 
-Classwork is a local-network classroom application for teachers to manage activities and students to submit their work. It runs without internet access, external services, third-party packages, or a separate web API.
+Classwork is a local-network classroom application for teachers to manage activities and students to submit their work. The Python server connects to a Supabase PostgreSQL database; uploaded files remain on the server computer.
 
 ## Objectives
 
 - Give teachers a clear view of classroom activities and submission progress.
 - Help students find tasks, meet deadlines, submit work, and view feedback.
-- Keep classroom data on a computer controlled by the school or team.
+- Keep uploaded files on a computer controlled by the school or team.
 
 ## Features
 
@@ -25,20 +25,44 @@ See [FEATURES.md](FEATURES.md) for the full feature list and [SYSTEM-DESIGN.md](
 
 ## Technologies
 
-- Python 3.10 or newer, using only the Python standard library.
-- SQLite database and local upload directory.
+- Python 3.10 or newer and the `psycopg` PostgreSQL driver.
+- Supabase PostgreSQL database and local upload directory.
 - Server-rendered HTML and local CSS; no CDN or JavaScript dependency.
 - A small threaded WSGI web server for a trusted local network.
 
 ## Setup and run
 
-1. Install Python on the computer that will host the application. Python must already be available when running offline. Verify it with:
+1. Create a project at [supabase.com](https://supabase.com/) and save its database password securely. Wait for the project to finish provisioning.
+
+2. Open the project's **Connect** dialog. Under connection strings, choose **Session pooler** and copy the **PostgreSQL URI**. This is a `postgresql://...` database connection string, not the project URL or an API key. The session pooler supports IPv4 networks; do not use the transaction pooler for this application.
+
+3. Install Python 3.10 or newer on the host computer. In a PowerShell terminal in the project directory, install the driver:
 
    ```powershell
    python --version
+   python -m venv .venv
+   .\.venv\Scripts\Activate.ps1
+   python -m pip install -r requirements.txt
    ```
 
-2. In this project directory, initialize storage and create a teacher account:
+   If PowerShell blocks activation, run `.\.venv\Scripts\python.exe` instead of `python` in the following commands (and use it for the pip command too).
+
+4. Create a private configuration file:
+
+   ```powershell
+   if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+   notepad .env
+   ```
+
+   Replace the example after `STMS_DATABASE_URL=` with the complete connection string from step 2, including your database password. Replace Supabase's `[YOUR-PASSWORD]` placeholder; do not leave the brackets. If the password contains URI-reserved characters (such as `@`, `:`, `/`, `#`, or `%`), URL-encode the password before inserting it. For example, this command prompts without echoing it and prints its encoded form:
+
+   ```powershell
+   python -c "import getpass; from urllib.parse import quote; print(quote(getpass.getpass('Database password: '), safe=''))"
+   ```
+
+   The printed value is sensitive too. Do not share the URI, commit `.env`, or paste it into chat. An existing `STMS_DATABASE_URL` environment variable takes precedence over `.env`. The app requires an encrypted PostgreSQL connection.
+
+5. Initialize the database and create a teacher account:
 
    ```powershell
    python app.py init-db
@@ -47,7 +71,9 @@ See [FEATURES.md](FEATURES.md) for the full feature list and [SYSTEM-DESIGN.md](
 
    Enter the teacher's username and password when prompted. Passwords must contain 10–200 characters. Repeat the teacher creation command for additional teachers. There is no default account.
 
-3. Start the server:
+   Initialization creates tables in a private `stms` schema, not the Supabase public API schema. It is safe to run again; it does not erase its existing records. Do not expose that schema through the Supabase Data API or grant browser roles access. This is a **fresh database**: previous SQLite records are not imported or deleted. Existing local uploads are not automatically linked to the new database.
+
+6. Start the server:
 
    ```powershell
    python app.py serve
@@ -55,7 +81,7 @@ See [FEATURES.md](FEATURES.md) for the full feature list and [SYSTEM-DESIGN.md](
 
    Open `http://127.0.0.1:8000` on the host. Press **Ctrl+C** in the terminal to stop the server.
 
-4. To allow other devices on a **trusted private LAN**, instead start:
+7. To allow other devices on a **trusted private LAN**, instead start:
 
    ```powershell
    python app.py serve --host 0.0.0.0 --port 8000
@@ -76,13 +102,20 @@ The server computer's local time zone is used when entering deadlines. Deadlines
 
 ## Data and backups
 
-The default `data/` directory contains `stms.sqlite3` and `uploads/`; it is excluded from Git. To use another location, set `STMS_DATA_DIR` or place `--data-dir PATH` **before** the command:
+Database records are stored in Supabase. The default `data/uploads/` directory contains uploaded files on the server and is excluded from Git. To use another local uploads location, set `STMS_DATA_DIR` or place `--data-dir PATH` **before** the command:
 
 ```powershell
 python app.py --data-dir "C:\ClassworkData" serve
 ```
 
-For a consistent backup, stop the server and copy the entire data directory, including both the database and uploads, to a protected location. To restore, stop the server and restore the whole directory together. Protect backups as they contain student work and account data.
+For a consistent backup, stop the server, take a PostgreSQL backup of the Supabase `stms` schema, and copy the local uploads directory at the same time. Use Supabase's backup/restore features if available on your plan, or a PostgreSQL backup tool such as `pg_dump`. Restore the matching database and uploads together. Check your Supabase plan's backup retention and availability; do not assume local files are backed up by Supabase. Protect all backups and the database URL: they contain or grant access to student data.
+
+### Connection troubleshooting
+
+- Ensure the project is active, the host has internet access, and `STMS_DATABASE_URL` contains the database URI and correct URL-encoded password. Reset the password in Supabase if necessary and update `.env`.
+- Use the **session pooler** URI if the host cannot use the direct connection's IPv6 address. Check any Supabase network restrictions and firewall settings.
+- If the app reports that the database is not initialized, run `python app.py init-db`. The connection's database role must be able to create the `stms` schema and tables.
+- If the database becomes unavailable while the server is running, requests may return an error until the connection is restored. Uploaded files remain local.
 
 ## Project progress timeline
 
@@ -102,6 +135,8 @@ The progress log, tracker state, Git internals, local data and uploads, caches, 
 
 - Use only on a trusted private LAN. The built-in server uses HTTP, **not HTTPS**: passwords and submissions can be observed by someone monitoring the network. Do not expose it to the internet or use it on an untrusted network.
 - The bundled server is intended for small local deployments, not a hardened production installation.
+- Internet access and an active Supabase project are required. The database connection requires TLS encryption (`sslmode=require`), but does not verify the server certificate's identity. The local HTTP server does not use TLS.
+- The PostgreSQL connection string grants server-side database access. Keep it private, restrict access to `.env`, and do not use it in browser code. The existing application—not Supabase Auth—handles user accounts and authorization.
 - Passwords are salted and hashed; sessions, form checks, and role-based authorization protect normal access. Teacher accounts are created through the local command line, not student registration.
 - Uploads are limited to 10 MiB and the extensions PDF, DOCX, TXT, PNG, JPG, and JPEG. Extensions are checked, but files are not malware-scanned. Open attachments with care.
 - Notifications and reminders are in the application only; no email or push service is used.
@@ -116,4 +151,4 @@ The progress log, tracker state, Git internals, local data and uploads, caches, 
 python -m unittest -v
 ```
 
-See [TESTING.md](TESTING.md) for recorded results and outstanding manual checks.
+Without additional configuration, PostgreSQL integration tests are skipped. To run them, see [TESTING.md](TESTING.md) and use a separate test database, never your live classroom database.

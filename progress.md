@@ -9,7 +9,7 @@ This file is the project timeline and change log. The tracker appends detected p
 - **Class pages:** student class navigation, approved member lists, class announcements, and shared resources.
 - **Student work:** dashboards, search and status filters, deadline reminders, written/file submissions, optional resubmission, and submission history.
 - **Teacher review:** submission tracking, grades, feedback, and in-app submission notifications.
-- **Interface and operation:** responsive local HTML/CSS, SQLite storage, local-network hosting, backups, and offline operation.
+- **Interface and operation:** responsive local HTML/CSS, Supabase PostgreSQL, local uploads, local-network hosting, and separate database/file backups.
 - **Quality and documentation:** automated tests and the five required project documentation files.
 - **Progress tracking:** automatic file-change timeline, feature-area labels, and a standalone tracking command.
 
