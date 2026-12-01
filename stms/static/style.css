@@ -108,6 +108,15 @@ th { color: var(--muted); background: #fafbfd; }
 tr:last-child td { border-bottom: 0; }
 .prewrap { white-space: pre-wrap; overflow-wrap: anywhere; }
 .answer { background: #f5f7fb; padding: 14px; border-radius: 8px; }
+.class-layout { margin-top: 30px; }
+.class-layout .section { margin-top: 0; margin-bottom: 34px; }
+.content-item { padding: 18px 20px; border-bottom: 1px solid var(--line); }
+.content-item:last-child { border-bottom: 0; }
+.content-item .section-heading { margin-bottom: 2px; }
+.content-text { margin-top: 12px; }
+.resource-link { margin: 12px 0 0; }
+.member-list { margin: 0; padding-left: 20px; overflow-wrap: anywhere; }
+.back-secondary { margin-left: 16px; }
 @media (max-width: 700px) {
   .topbar-inner { flex-wrap: wrap; gap: 14px; }
   nav { order: 3; width: 100%; gap: 16px; }

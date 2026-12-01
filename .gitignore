@@ -2,3 +2,6 @@ __pycache__/
 *.py[cod]
 data/
 .venv/
+.progress-state.json
+.progress-state.tmp
+.progress-tracker.lock

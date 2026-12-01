@@ -12,12 +12,14 @@ Classwork is a local-network classroom application for teachers to manage activi
 
 - Teacher and student accounts with role-based access.
 - Student registration, class codes, and teacher-approved enrollment.
+- Dedicated class pages with members, announcements, shared files, and class-specific activities.
 - Assignments, quizzes, projects, and other activities assigned to a class or selected students.
 - Deadlines, task search and status filters, upcoming and overdue reminders.
 - Written answers and local file uploads; optional teacher-controlled resubmission.
 - Submission tracking and history, grades, feedback, and teacher notifications.
 - Activity deletion with retained records and a restore option.
 - Responsive, keyboard-accessible, server-rendered pages.
+- Automatic project progress tracking in `progress.md`.
 
 See [FEATURES.md](FEATURES.md) for the full feature list and [SYSTEM-DESIGN.md](SYSTEM-DESIGN.md) for design details.
 
@@ -68,6 +70,7 @@ See [FEATURES.md](FEATURES.md) for the full feature list and [SYSTEM-DESIGN.md](
 3. The teacher approves each request on the class page.
 4. The teacher creates an activity, selects its audience, deadline, score, and resubmission setting.
 5. Students submit answers or files. The teacher reviews and returns grades or feedback.
+6. Students can open **My classes** to view their approved classrooms, members, announcements, and shared resources. Teachers can post announcements and upload resources from their class page.
 
 The server computer's local time zone is used when entering deadlines. Deadlines and submission times are stored in UTC and displayed in the server's local time zone. Late submissions are accepted and marked late. Changing a deadline recalculates existing submissions' late indicators.
 
@@ -81,6 +84,20 @@ python app.py --data-dir "C:\ClassworkData" serve
 
 For a consistent backup, stop the server and copy the entire data directory, including both the database and uploads, to a protected location. To restore, stop the server and restore the whole directory together. Protect backups as they contain student work and account data.
 
+## Project progress timeline
+
+`progress.md` lists the initial features and records detected project-file changes with timestamps and inferred feature areas. Tracking starts automatically when `python app.py serve` runs. To track project changes without running the application server:
+
+```powershell
+python app.py track-progress
+```
+
+Leave that command running while working; press **Ctrl+C** to stop it. Only one tracker runs per project directory. If using a custom data directory, pass the same `--data-dir` option to both commands so it is excluded from tracking.
+
+The tracker checks for changes approximately every two seconds. Its first run establishes a baseline; subsequent starts compare against the last saved snapshot and report differences observed while it was stopped. The log records detection time, not necessarily the original edit time. Multiple edits between checks may be combined, and an edit reverted before the next check cannot be recovered. The feature labels are best-effort classifications, not generated explanations of what changed; update the feature summary manually when needed. For privacy, the data directory must not be the project root.
+
+The progress log, tracker state, Git internals, local data and uploads, caches, common environment/secret files, and database files are excluded. The tracker records file names and feature labels, not file contents. Its local snapshot and lock are ignored by Git; `progress.md` itself can be committed.
+
 ## Security and limitations
 
 - Use only on a trusted private LAN. The built-in server uses HTTP, **not HTTPS**: passwords and submissions can be observed by someone monitoring the network. Do not expose it to the internet or use it on an untrusted network.
@@ -90,6 +107,7 @@ For a consistent backup, stop the server and copy the entire data directory, inc
 - Notifications and reminders are in the application only; no email or push service is used.
 - A quiz is an activity with instructions and submitted answers/files; there is no timed quiz engine or automatic marking.
 - Deleted activities are hidden, not permanently erased, and can be restored from the class page.
+- Deleted announcements and resources are also hidden and can be restored. Shared resources use the same file limits and extension checks as submissions.
 - There is no self-service password reset or account-recovery email. Arrange account recovery with the local operator.
 
 ## Tests

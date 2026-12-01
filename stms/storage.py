@@ -81,6 +81,27 @@ CREATE TABLE IF NOT EXISTS notifications (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS notifications_teacher ON notifications(teacher_id, is_read);
+CREATE TABLE IF NOT EXISTS announcements (
+    id INTEGER PRIMARY KEY,
+    class_id INTEGER NOT NULL REFERENCES classes(id),
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    deleted_at TEXT
+);
+CREATE INDEX IF NOT EXISTS announcements_class ON announcements(class_id, id);
+CREATE TABLE IF NOT EXISTS class_resources (
+    id INTEGER PRIMARY KEY,
+    class_id INTEGER NOT NULL REFERENCES classes(id),
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    file_path TEXT NOT NULL,
+    original_filename TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    deleted_at TEXT
+);
+CREATE INDEX IF NOT EXISTS class_resources_class ON class_resources(class_id, id);
 """
 
 

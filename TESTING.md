@@ -4,7 +4,7 @@
 
 Command: `python -m unittest -v`  
 Environment: Windows, Python 3.15.2.  
-Result: **10 tests passed**. Tests use temporary data and do not alter the application's normal database.
+Result: **18 tests passed**. Tests use temporary data and do not alter the application's normal database.
 
 | Feature | Test scenario | Expected result | Actual result | Result |
 |---|---|---|---|---|
@@ -18,6 +18,14 @@ Result: **10 tests passed**. Tests use temporary data and do not alter the appli
 | Upload size | Submit a file larger than 10 MiB. | Request rejected without storing a submission or file. | Request returned 400; no submission or file was saved. | Pass |
 | Concurrent submissions | Submit twice simultaneously when resubmission is disabled. | Only one submission is accepted. | One request returned 303 and the other 403; one record exists. | Pass |
 | Local HTTP server | Start the server on loopback and request the login page and stylesheet. | Both resources load over local HTTP. | Both returned HTTP 200. | Pass |
+| Student class pages | Open classes as approved and pending students; inspect members, selected tasks, and filters. | Approved students see only permitted information; pending students cannot open the page. | Navigation, visibility, and filtering matched expectations. | Pass |
+| Announcements | Create, edit, delete, and restore an announcement; try unauthorized changes and HTML input. | Only the owning teacher can manage posts; students see safe, active content. | Permissions, escaping, deletion, and restoration matched expectations. | Pass |
+| Shared class resources | Upload, download, delete, and restore a resource; try oversized and disallowed files and unauthorized access. | Only approved students and the owning teacher can download active resources. | File validation, access checks, and restoration matched expectations. | Pass |
+| Existing database | Open an existing database twice after adding the new tables. | Existing records remain and new tables are created safely. | Existing user remained; both new tables were available. | Pass |
+| Progress change log | Modify, add, and delete project files while changing excluded data. | The log records feature areas without recording private file contents or data paths. | Project changes were logged; excluded paths and contents were absent. | Pass |
+| Progress after restart | Change a project file after saving a baseline, then restart tracking. | The difference is recorded once. | The change appeared once in the log. | Pass |
+| Automatic progress tracking | Run a tracker and attempt to start another for the same project. | File changes are detected and only one tracker holds the lock. | Detection succeeded; the second tracker was refused until the lock was released. | Pass |
+| Server tracker integration | Start and stop the server with mocked server and tracker objects. | Server startup and shutdown start and stop tracking. | Both tracker calls were made as expected. | Pass |
 
 ## Manual checks still required
 

@@ -43,3 +43,4 @@ Keep commits focused and do not commit `data/`, uploaded work, passwords, or gen
 3. Request a teammate's review; address feedback and resolve conflicts without discarding others' changes.
 4. Merge after the required review and checks pass, following the team's chosen merge policy.
 5. Update documentation and feature assignments when behavior or ownership changes.
+6. Review `progress.md` before committing. The tracker records file-level changes and likely feature areas; add any meaningful feature details that cannot be inferred automatically.
