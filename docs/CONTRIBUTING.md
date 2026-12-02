@@ -6,11 +6,11 @@ Names have not yet been provided. Replace **Unassigned** with the responsible te
 
 | Work area | Assigned member |
 |---|---|
-| Accounts, sessions, and security | Unassigned |
-| Classes and activities | Unassigned |
-| Submissions, grades, and notifications | Unassigned |
-| Interface and accessibility | Unassigned |
-| Testing and documentation | Unassigned |
+| Accounts, sessions, and security | Rowel |
+| Classes and activities | Pombo |
+| Submissions, grades, and notifications | Pombo |
+| Interface and accessibility | Rowel |
+| Testing and documentation | Villamor, Guides, Arrocena, Olayvar, Sinangote |
 
 Update [FEATURES.md](FEATURES.md) when feature ownership is agreed.
 
